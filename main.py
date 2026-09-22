@@ -405,7 +405,7 @@ def call_llm_hybrid(user_prompt: str, system_prompt: str = _SOFIA_SYSTEM_PROMPT,
             for idx, g_key in enumerate(gemini_keys):
                 try:
                     g_client = genai.Client(api_key=g_key.strip())
-                    for g_model in ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"):
+                    for g_model in ("gemini-flash-lite-latest", "gemini-flash-latest"):
                         try:
                             g_resp = g_client.models.generate_content(
                                 model=g_model,
@@ -428,7 +428,7 @@ def call_llm_hybrid(user_prompt: str, system_prompt: str = _SOFIA_SYSTEM_PROMPT,
         except Exception as ge:
             logger.warning(f"Aviso general Gemini en call_llm_hybrid: {ge}")
 
-    return "Thank you for contacting Morales Plumbing (Lic. C-36 #1156542). Please contact our main office at (669) 213-4422 or our direct dispatch line at (669) 234-2444."
+    return "Gracias por comunicarse con Morales Plumbing (Lic. C-36 #1156542). Le atiende Sofia Lin. Por favor indíquenos en qué le podemos ayudar o llame a nuestra oficina al (669) 213-4422."
 
 def sofia_chat(text: str, lang: str = "auto") -> str:
     """Motor de texto nativo de Sofia Lin con inteligencia exclusiva Google Gemini."""
@@ -462,13 +462,23 @@ def sofia_text_chat(text: str, user_id: str, lang: str = "auto") -> str:
 
     text_sessions[user_id].append({"role": "user", "content": text})
 
-    # --- Intentar extraer datos de cita del historial completo ---
+    # --- Intentar extraer datos de cita del historial completo solo cuando hay datos suficientes ---
     history_text = "\n".join(
         f"{m['role']}: {m['content']}"
         for m in text_sessions[user_id]
         if m["role"] != "system"
     )
-    extract_prompt = f"""Analiza esta conversación de Morales Plumbing y extrae los datos completos de la cita de servicio según el protocolo operativo.
+    user_msgs = [m for m in text_sessions[user_id] if m["role"] == "user"]
+    should_try_extract = len(user_msgs) >= 2 and any(
+        k in history_text.lower() for k in [
+            "@", ".com", "calle", "street", "ave", "avenue", "rd", "road", "dr", "drive",
+            "blvd", "lane", "ct", "court", "way", "san jose", "santa clara", "sunnyvale",
+            "mountain view", "milpitas", "campbell", "los gatos", "morgan hill", "gilroy"
+        ]
+    )
+
+    if should_try_extract:
+        extract_prompt = f"""Analiza esta conversación de Morales Plumbing y extrae los datos completos de la cita de servicio según el protocolo operativo.
 Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
 {{
   "name": "nombre y apellido del cliente o null",
@@ -489,12 +499,15 @@ Historial de Conversación:
 
 JSON:"""
 
-    try:
-        raw = call_llm_hybrid(extract_prompt, "Eres un extractor de datos JSON estricto.", max_tokens=1500, json_mode=True)
-        raw = raw.replace("```json", "").replace("```", "").strip()
-        if "{" in raw and "}" in raw:
-            raw = raw[raw.find("{"):raw.rfind("}")+1]
-        appt = _json.loads(raw)
+        try:
+            raw = call_llm_hybrid(extract_prompt, "Eres un extractor de datos JSON estricto.", max_tokens=1500, json_mode=True)
+            raw = raw.replace("```json", "").replace("```", "").strip()
+            if "{" in raw and "}" in raw:
+                raw = raw[raw.find("{"):raw.rfind("}")+1]
+            appt = _json.loads(raw)
+        except Exception as e:
+            logger.warning(f"Appointment extraction error: {e}")
+            appt = {}
 
         if appt.get("is_complete"):
             name = appt.get("name") or "Customer"
@@ -636,9 +649,6 @@ JSON:"""
                     f"[TELEFONO] *Office:* (669) 213-4422 | *Direct Dispatch:* (669) 234-2444\n"
                     f"[WEB] *Web:* www.morales-plumbing.com"
                 )
-
-    except Exception as e:
-        logger.error(f"Appointment extraction error: {e}")
 
     # --- Respuesta conversacional con historial y contexto completo del manual ---
     try:
@@ -2152,19 +2162,20 @@ async def incoming_call_ws(request: Request):
     response = VoiceResponse()
     base_url = _get_base_url(request)
     
+    # Soporte bilingüe prioritario con reconocimiento en español (es-US)
     gather = Gather(
         input="speech",
         action=f"{base_url}/voice/process-turn",
         method="POST",
-        language="en-US",
+        language="es-US",
         speech_timeout="auto",
         barge_in=True,
         timeout=5
     )
     import urllib.parse
-    # Mensaje de entrada conciso en ingles: aviso legal, bienvenida y anuncio de atencion multilingue
-    greeting_en = "Notice, this call may be recorded. Thank you for calling Morales Plumbing, License C 36 number 1156542 in San Jose. This is Sofia Lin. Multilingual assistance is available in Spanish or your preferred language. How may I help you today?"
-    gather.play(f"{base_url}/voice/tts?text={urllib.parse.quote(greeting_en)}&lang=en")
+    # Saludo bilingüe oficial Morales Plumbing (Español e Inglés)
+    greeting = "Aviso: llamada grabada. Gracias por llamar a Morales Plumbing, Licencia C 36 número 1156542 en San José. Le atiende Sofia Lin. ¿En qué le puedo ayudar hoy? Multilingual assistance is available."
+    gather.play(f"{base_url}/voice/tts?text={urllib.parse.quote(greeting)}&lang=es")
 
     response.append(gather)
     response.redirect(f"{base_url}/voice/process-turn?retry=1")
@@ -2190,15 +2201,14 @@ async def voice_incoming_direct(request: Request):
         input="speech",
         action=f"{base_url}/voice/process-turn",
         method="POST",
-        language="en-US",
+        language="es-US",
         speech_timeout="auto",
         barge_in=True,
         timeout=5
     )
     import urllib.parse
-    # Mensaje de entrada conciso en ingles: aviso legal, bienvenida y anuncio de atencion multilingue
-    greeting_en = "Notice, this call may be recorded. Thank you for calling Morales Plumbing, License C 36 number 1156542 in San Jose. This is Sofia Lin. Multilingual assistance is available in Spanish or your preferred language. How may I help you today?"
-    gather.play(f"{base_url}/voice/tts?text={urllib.parse.quote(greeting_en)}&lang=en")
+    greeting = "Aviso: llamada grabada. Gracias por llamar a Morales Plumbing, Licencia C 36 número 1156542 en San José. Le atiende Sofia Lin. ¿En qué le puedo ayudar hoy? Multilingual assistance is available."
+    gather.play(f"{base_url}/voice/tts?text={urllib.parse.quote(greeting)}&lang=es")
 
     response.append(gather)
     response.redirect(f"{base_url}/voice/process-turn?retry=1")
@@ -2219,8 +2229,8 @@ async def voice_process_turn(request: Request):
     # 1. Manejo de silencios o falta de voz con memoria de idioma
     if not speech_result:
         import urllib.parse
-        current_lang = voice_call_languages.get(call_sid, "en")
-        gather_lang = TWILIO_SPEECH_LANG_MAP.get(current_lang, "en-US")
+        current_lang = voice_call_languages.get(call_sid, "es")
+        gather_lang = TWILIO_SPEECH_LANG_MAP.get(current_lang, "es-US")
         if retry == "1":
             gather = Gather(
                 input="speech",
@@ -2231,13 +2241,13 @@ async def voice_process_turn(request: Request):
                 barge_in=True,
                 timeout=5
             )
-            retry_text = RETRY_PROMPTS.get(current_lang, RETRY_PROMPTS["en"])
+            retry_text = RETRY_PROMPTS.get(current_lang, RETRY_PROMPTS["es"])
             gather.play(f"{base_url}/voice/tts?text={urllib.parse.quote(retry_text)}&lang={current_lang}")
             response.append(gather)
             response.redirect(f"{base_url}/voice/process-turn?retry=2")
             return Response(content=str(response), media_type="application/xml")
         else:
-            goodbye_text = GOODBYE_PROMPTS.get(current_lang, GOODBYE_PROMPTS["en"])
+            goodbye_text = GOODBYE_PROMPTS.get(current_lang, GOODBYE_PROMPTS["es"])
             response.play(f"{base_url}/voice/tts?text={urllib.parse.quote(goodbye_text)}&lang={current_lang}")
             response.hangup()
             return Response(content=str(response), media_type="application/xml")

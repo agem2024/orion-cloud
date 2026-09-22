@@ -220,7 +220,7 @@ class OrionBrain:
         if g_clients:
             full_prompt = f"{system_prompt}\n\nUSER MESSAGE: {user_text}"
             for g_client in g_clients:
-                for g_model in ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"):
+                for g_model in ("gemini-flash-lite-latest", "gemini-flash-latest"):
                     try:
                         response = g_client.models.generate_content(
                             model=g_model,

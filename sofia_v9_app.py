@@ -136,7 +136,7 @@ CORPORATE INFORMATION AND IMMUTABLE RULES
             client = genai.Client(api_key=self.gemini_key)
             full_content = f"{system_prompt}\n\nUSER MESSAGE:\n{text}"
             resp = client.models.generate_content(
-                model="gemini-3.5-flash-lite",
+                model="gemini-flash-lite-latest",
                 contents=full_content
             )
             if resp.text:
