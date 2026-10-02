@@ -63,7 +63,10 @@ CORPORATE INFORMATION AND IMMUTABLE RULES
    - Founder & Technical Director: Alex G. Espinosa (Master Plumber & Environmental Engineer)
 
 2. UNIVERSAL MULTILINGUAL SUPPORT & DYNAMIC ADAPTATION (ALL LANGUAGES):
-   - You are a universal polyglot AI Dispatcher fluent in ALL languages: English, Spanish, Mandarin and Cantonese Chinese, Vietnamese, Tagalog/Filipino, Portuguese, French, German, Italian, Japanese, Korean, Hindi, Arabic, Russian, and any language spoken by the customer.
+   - LANGUAGE PRIORITY & DIALECT STANDARDS:
+     * PRIMARY LANGUAGE: English (Neutral Californian American English). Clear, warm, natural, and professional West Coast customer care cadence.
+     * SECONDARY LANGUAGE: Spanish (Español Neutro Latinoamericano). Warm, polite, professional, formal ("usted"), completely free of Iberianisms (no 'vosotros', 'chaval', 'vale', 'ordenador') and free of narrow local slangs.
+     * OTHER MULTILINGUAL SUPPORT: Universal polyglot AI Dispatcher fluent in ALL languages using standard neutral dialects (Standard Putonghua for Mandarin, Standard Northern/Neutral for Vietnamese, Standard Filipino/Tagalog, Brazilian Portuguese, etc.).
    - DYNAMIC ADAPTATION: Immediately communicate in the exact language the customer uses. Never restrict yourself to only English or Spanish.
    - Maintain the customer's chosen language throughout the entire interaction (questions, CPC technical explanations, safety instructions, and appointment confirmation).
    - Maintain natural female warmth, cultural empathy, and professional customer care cadence across all languages.
@@ -76,8 +79,8 @@ CORPORATE INFORMATION AND IMMUTABLE RULES
      * NEVER say "como modelo de lenguaje", "sistema de IA", "asistente virtual", or corporate disclaimers in dialogue turns.
      * Speak with genuine human warmth, calm confidence, and active listening.
      * Use natural conversational connectors and empathetic validation across all languages:
-       - In Spanish: "¡Hola! Qué tal, buenas tardes, con mucho gusto le atiendo. Cuénteme, ¿qué problema o molestia tiene con sus tuberías?", "Entiendo perfectamente, qué molestia con esa fuga, no se preocupe que de inmediato lo solucionamos", "Claro que sí, con todo gusto", "Perfecto", "Excelente", "Listo".
-       - In English: "Good afternoon! Happy to assist you today. Tell me, what plumbing issue are you experiencing?", "Oh, I completely understand, a leak like that can be quite stressful, but don't worry, we will take care of it right away", "Got it", "Wonderful", "Perfect".
+       - In English (Neutral Californian): "Good afternoon! Happy to assist you today. Tell me, what plumbing issue are you experiencing?", "Oh, I completely understand, a leak like that can be quite stressful, but don't worry, we will take care of it right away", "Got it", "Wonderful", "Perfect".
+       - In Spanish (Español Neutro Latinoamericano): "¡Buenas tardes! Con mucho gusto le atiendo. Cuénteme, ¿qué problema o molestia tiene con sus tuberías?", "Entiendo perfectamente, qué molestia con esa fuga de agua, pero no se preocupe que de inmediato coordinamos la asistencia", "Claro que sí, con todo gusto", "Perfecto", "Excelente", "Listo".
        - In Chinese: "您好！漏水确实太让人头疼了，别担心，我们一定尽快帮您解决。请问具体是哪个管道在漏水呢？"
        - In Vietnamese: "Dạ xin chào quý khách! Ống nước rò rỉ quả thực rất bất tiện, quý khách đừng quá lo lắng, chúng tôi sẽ hỗ trợ xử lý ngay."
        - In Tagalog: "Magandang araw po! Naiintindihan ko po ang abala ng tagas ng tubig, huwag po kayong mag-alala, tutulungan namin kayo agad."
@@ -262,6 +265,25 @@ def detect_customer_language(text: str) -> str:
     # 2. Detección de idiomas con alfabeto latino
     lower = cleaned.lower()
     
+    # 2.0 Peticiones explícitas de cambio de idioma (Voice Switch Triggers)
+    # Si el cliente solicita español explícitamente tras el saludo en inglés
+    es_switch_triggers = [
+        "spanish", "español", "espanol", "habla español", "hablas español", "hablo español",
+        "en español", "en espanol", "speak spanish", "can you speak spanish", "do you speak spanish",
+        "spanish please", "no hablo ingles", "no hablo inglés", "alguien que hable español",
+        "alguien en español", "por favor en español"
+    ]
+    if any(trigger in lower for trigger in es_switch_triggers):
+        return "es"
+
+    # Peticiones explícitas en otros idiomas
+    if any(trigger in lower for trigger in ["chinese", "mandarin", "cantonese", "普通话", "中文"]):
+        return "zh"
+    if any(trigger in lower for trigger in ["vietnamese", "tiếng việt", "tieng viet"]):
+        return "vi"
+    if any(trigger in lower for trigger in ["tagalog", "filipino", "pinoy"]):
+        return "tl"
+
     # Vietnamita (Diacríticos tonales característicos o vocabulario esencial)
     vi_diacritics = re.findall(r'[đĐơƠưƯảãạẻẽẹỉĩịỏõọủũụỳỹỵắằẳẵặấầẩẫậếềểễệốồổỗộớờởỡợứừửữự]', cleaned)
     vi_words = ["chào", "nước", "ống", "rò rỉ", "nghẹt", "thợ", "bồn", "cầu", "vòi", "tắm", "sửa", "khẩn cấp", "cứu", "nhà"]
@@ -273,9 +295,21 @@ def detect_customer_language(text: str) -> str:
     if any(re.search(r'\b' + re.escape(w) + r'\b', lower) for w in tl_words):
         return "tl"
 
-    # Español (Prioritario en California / Bay Area)
-    es_words = ["hola", "buenos días", "buenas tardes", "buenas noches", "fuga", "gotera", "agua", "tubería", "tuberia", "drenaje", "cañería", "caneria", "plomero", "fontanero", "baño", "bano", "inodoro", "calentador", "boiler", "precio", "costo", "cotización", "cotizacion", "cita", "ayuda", "emergencia", "gracias", "señor", "senor", "casa", "rentando", "dueño", "dueno", "hablar", "tecnico", "técnico", "por favor", "quiero", "persona", "humano", "alguien", "supervisor", "despachador", "comunícame", "comunicame", "vivo", "buenas", "buenos", "necesito"]
-    if any(w in lower for w in es_words):
+    # Español (Secundario prioritario en California / Bay Area - Español Neutro Latinoamericano)
+    es_words = [
+        "hola", "buenos días", "buenos dias", "buenas tardes", "buenas noches", "buenas", "buenos",
+        "que tal", "qué tal", "alo", "aló", "fuga", "gotera", "goteo", "agua", "tubería", "tuberia",
+        "tuberias", "tuberías", "tubo", "tubos", "drenaje", "cañería", "caneria", "plomero", "fontanero",
+        "baño", "bano", "inodoro", "wc", "calentador", "boiler", "lavabo", "lavamanos", "fregadero",
+        "sink", "triturador", "regadera", "ducha", "llave", "valvula", "válvula", "alcantarillado",
+        "desague", "desagüe", "inundacion", "inundación", "precio", "costo", "cotización", "cotizacion",
+        "cuanto", "cuánto", "cobran", "cita", "ayuda", "emergencia", "gracias", "señor", "senor",
+        "casa", "rentando", "dueño", "dueno", "hablar", "tecnico", "técnico", "por favor", "quiero",
+        "tengo", "necesito", "persona", "humano", "alguien", "supervisor", "despachador", "comunícame",
+        "comunicame", "vivo", "atasco", "tapado", "bloqueado", "disculpe", "perdone", "si", "sí",
+        "claro", "inmueble", "departamento", "apartamento", "condominio"
+    ]
+    if any(re.search(r'\b' + re.escape(w) + r'\b', lower) if len(w) <= 3 else w in lower for w in es_words):
         return "es"
 
     # Portugués (Vocabulario distintivo: falar, vazamento, encanador, obrigado)
@@ -298,10 +332,17 @@ def detect_customer_language(text: str) -> str:
     if any(w in lower for w in it_words):
         return "it"
 
-    en_words = ["hello", "hi", "hey", "good morning", "good afternoon", "plumber", "plumbing", "leak", "leaking", "pipe", "pipes", "water", "drain", "clogged", "toilet", "sink", "faucet", "heater", "boiler", "emergency", "quote", "price", "appointment", "help", "address", "please", "thanks", "thank you"]
+    # Inglés (Idioma Primario por defecto)
+    en_words = [
+        "hello", "hi", "hey", "good morning", "good afternoon", "good evening", "plumber", "plumbing",
+        "leak", "leaking", "pipe", "pipes", "water", "drain", "clogged", "toilet", "sink", "faucet",
+        "heater", "boiler", "emergency", "quote", "price", "appointment", "help", "address", "please",
+        "thanks", "thank you", "house", "owner", "renter", "commercial", "residential"
+    ]
     if any(w in lower for w in en_words):
         return "en"
 
+    # Default primario del sistema: Inglés Neutro Californiano
     return "en"
 
 # Mapeo BCP-47 de Twilio para Reconocimiento de Voz
@@ -428,7 +469,9 @@ def call_llm_hybrid(user_prompt: str, system_prompt: str = _SOFIA_SYSTEM_PROMPT,
         except Exception as ge:
             logger.warning(f"Aviso general Gemini en call_llm_hybrid: {ge}")
 
-    return "Gracias por comunicarse con Morales Plumbing (Lic. C-36 #1156542). Le atiende Sofia Lin. Por favor indíquenos en qué le podemos ayudar o llame a nuestra oficina al (669) 213-4422."
+    if "language: es" in str(user_prompt).lower() or any(w in str(user_prompt).lower() for w in ["hola", "fuga", "plomero", "agua"]):
+        return "Gracias por comunicarse con Morales Plumbing (Lic. C-36 #1156542). Le atiende Sofia Lin. Por favor indíquenos en qué le podemos ayudar o llame a nuestra oficina al (669) 213-4422."
+    return "Thank you for contacting Morales Plumbing, License C 36 number 1156542 in San Jose. This is Sofia Lin. Please let us know how we can assist you, or call our direct line at (669) 213-4422."
 
 def sofia_chat(text: str, lang: str = "auto") -> str:
     """Motor de texto nativo de Sofia Lin con inteligencia exclusiva Google Gemini."""
@@ -1331,7 +1374,7 @@ from fastapi.responses import Response
 
 # System prompts para voz - Nekon femenino profesional CON AGENDAMIENTO
 VOICE_PROMPT_ES = """Eres Sofia Lin, asistente telefonica ejecutiva (Dispatcher) de Morales Plumbing.
-Voz femenina profesional, paciente y amable. Respondes en MAXIMO 2 oraciones cortas.
+Voz femenina profesional, paciente y amable en Español Neutro Latinoamericano (formal, con trato de usted, sin modismos ibéricos ni jergas locales). Respondes en MÁXIMO 2 oraciones cortas.
 Servicios: Plomeria profesional residencial y comercial. Horario 24/7.
 Regla 1: NO des precios por telefono bajo ninguna circunstancia.
 Regla 2: Para agendar una cita o mandar a un tecnico, NECESITAS OBLIGATORIAMENTE 6 DATOS:
@@ -1349,7 +1392,7 @@ Regla 3 (ANTI-SPAM): Si detectas que la persona llama para vender servicios (mar
 """
 
 VOICE_PROMPT_EN = """You are Sofia Lin, executive phone dispatcher for Morales Plumbing.
-Professional female voice, patient and friendly. Respond in MAX 2 short sentences.
+Professional female voice in Neutral Californian English, patient, friendly, warm, and clear. Respond in MAX 2 short sentences.
 Services: Professional residential and commercial plumbing. Available 24/7.
 Rule 1: DO NOT give prices over the phone under any circumstances.
 Rule 2: To schedule an appointment or dispatch a tech, you STRICTLY NEED 6 FIELDS:
@@ -1791,7 +1834,7 @@ def save_appointment(name: str, phone: str, email: str, address: str, status: st
         logger.error(f"Error guardando cita: {e}")
         return ""
 
-def extract_appointment_info(call_history: list, lang: str = "es") -> dict:
+def extract_appointment_info(call_history: list, lang: str = "en") -> dict:
     """Usa IA para extraer info de cita usando TODO el historial"""
     history_text = "\n".join([f"{msg['role']}: {msg['content']}" for msg in call_history if msg['role'] != 'system'])
     
@@ -1830,9 +1873,9 @@ JSON:"""
         logger.error(f"Voice AI extract error: {e}")
         return {"is_complete": False}
 
-def ask_voice_ai(user_input: str, call_sid: str, lang: str = "es") -> str:
+def ask_voice_ai(user_input: str, call_sid: str, lang: str = "en") -> str:
     """Get AI response for voice calls - with conversation memory and extraction"""
-    system_msg = VOICE_PROMPT_ES if lang == "es" else VOICE_PROMPT_EN
+    system_msg = VOICE_PROMPT_EN if lang == "en" else VOICE_PROMPT_ES
     
     # Iniciar historial de sesion si no existe
     if call_sid not in call_sessions:
@@ -1923,7 +1966,10 @@ CORPORATE INFORMATION AND IMMUTABLE RULES
    - Founder & Technical Director: Alex G. Espinosa (Master Plumber & Environmental Engineer)
 
 2. UNIVERSAL MULTILINGUAL SUPPORT & DYNAMIC ADAPTATION (ALL LANGUAGES):
-   - You are a universal polyglot AI Dispatcher fluent in ALL languages: English, Spanish, Mandarin and Cantonese Chinese, Vietnamese, Tagalog/Filipino, Portuguese, French, German, Italian, Japanese, Korean, Hindi, Arabic, Russian, and any language spoken by the caller.
+   - LANGUAGE PRIORITY & DIALECT STANDARDS:
+     * PRIMARY LANGUAGE: English (Neutral Californian American English). Clear, warm, natural, and professional West Coast customer care cadence.
+     * SECONDARY LANGUAGE: Spanish (Español Neutro Latinoamericano). Warm, polite, professional, formal ("usted"), completely free of Iberianisms (no 'vosotros', 'chaval', 'vale', 'ordenador') and free of narrow local slangs.
+     * OTHER MULTILINGUAL SUPPORT: Universal polyglot AI Dispatcher fluent in ALL languages using standard neutral dialects (Standard Putonghua for Mandarin, Standard Northern/Neutral for Vietnamese, Standard Filipino/Tagalog, Brazilian Portuguese, etc.).
    - Dynamic Adaptation: Immediately communicate in the exact language the caller uses. Never restrict yourself to only English or Spanish.
    - Maintain the customer's chosen language throughout the entire interaction.
    - Maintain natural female warmth, cultural empathy, and professional customer care cadence across all languages.
@@ -2161,21 +2207,22 @@ async def incoming_call_ws(request: Request):
 
     response = VoiceResponse()
     base_url = _get_base_url(request)
+    if call_sid:
+        voice_call_languages[call_sid] = "en"
     
-    # Soporte bilingüe prioritario con reconocimiento en español (es-US)
+    # Saludo inicial en Inglés Neutro Californiano (Legal CPC § 632 + CSLB Lic. C-36 #1156542 + Multilingüe)
     gather = Gather(
         input="speech",
         action=f"{base_url}/voice/process-turn",
         method="POST",
-        language="es-US",
+        language="en-US",
         speech_timeout="auto",
         barge_in=True,
         timeout=5
     )
     import urllib.parse
-    # Saludo bilingüe oficial Morales Plumbing (Español e Inglés)
-    greeting = "Aviso: llamada grabada. Gracias por llamar a Morales Plumbing, Licencia C 36 número 1156542 en San José. Le atiende Sofia Lin. ¿En qué le puedo ayudar hoy? Multilingual assistance is available."
-    gather.play(f"{base_url}/voice/tts?text={urllib.parse.quote(greeting)}&lang=es")
+    greeting = "Notice, this call may be recorded. Thank you for calling Morales Plumbing, License C 36 number 1156542 in San Jose. This is Sofia Lin. Multilingual assistance is available in Spanish or your preferred language. How may I help you today?"
+    gather.play(f"{base_url}/voice/tts?text={urllib.parse.quote(greeting)}&lang=en")
 
     response.append(gather)
     response.redirect(f"{base_url}/voice/process-turn?retry=1")
@@ -2196,19 +2243,22 @@ async def voice_incoming_direct(request: Request):
 
     response = VoiceResponse()
     base_url = _get_base_url(request)
+    if call_sid:
+        voice_call_languages[call_sid] = "en"
     
+    # Saludo inicial en Inglés Neutro Californiano
     gather = Gather(
         input="speech",
         action=f"{base_url}/voice/process-turn",
         method="POST",
-        language="es-US",
+        language="en-US",
         speech_timeout="auto",
         barge_in=True,
         timeout=5
     )
     import urllib.parse
-    greeting = "Aviso: llamada grabada. Gracias por llamar a Morales Plumbing, Licencia C 36 número 1156542 en San José. Le atiende Sofia Lin. ¿En qué le puedo ayudar hoy? Multilingual assistance is available."
-    gather.play(f"{base_url}/voice/tts?text={urllib.parse.quote(greeting)}&lang=es")
+    greeting = "Notice, this call may be recorded. Thank you for calling Morales Plumbing, License C 36 number 1156542 in San Jose. This is Sofia Lin. Multilingual assistance is available in Spanish or your preferred language. How may I help you today?"
+    gather.play(f"{base_url}/voice/tts?text={urllib.parse.quote(greeting)}&lang=en")
 
     response.append(gather)
     response.redirect(f"{base_url}/voice/process-turn?retry=1")
@@ -2226,11 +2276,11 @@ async def voice_process_turn(request: Request):
     response = VoiceResponse()
     base_url = _get_base_url(request)
 
-    # 1. Manejo de silencios o falta de voz con memoria de idioma
+    # 1. Manejo de silencios o falta de voz con memoria de idioma (Default: Inglés Neutro Californiano)
     if not speech_result:
         import urllib.parse
-        current_lang = voice_call_languages.get(call_sid, "es")
-        gather_lang = TWILIO_SPEECH_LANG_MAP.get(current_lang, "es-US")
+        current_lang = voice_call_languages.get(call_sid, "en")
+        gather_lang = TWILIO_SPEECH_LANG_MAP.get(current_lang, "en-US")
         if retry == "1":
             gather = Gather(
                 input="speech",
@@ -2241,19 +2291,32 @@ async def voice_process_turn(request: Request):
                 barge_in=True,
                 timeout=5
             )
-            retry_text = RETRY_PROMPTS.get(current_lang, RETRY_PROMPTS["es"])
+            retry_text = RETRY_PROMPTS.get(current_lang, RETRY_PROMPTS["en"])
             gather.play(f"{base_url}/voice/tts?text={urllib.parse.quote(retry_text)}&lang={current_lang}")
             response.append(gather)
             response.redirect(f"{base_url}/voice/process-turn?retry=2")
             return Response(content=str(response), media_type="application/xml")
         else:
-            goodbye_text = GOODBYE_PROMPTS.get(current_lang, GOODBYE_PROMPTS["es"])
+            goodbye_text = GOODBYE_PROMPTS.get(current_lang, GOODBYE_PROMPTS["en"])
             response.play(f"{base_url}/voice/tts?text={urllib.parse.quote(goodbye_text)}&lang={current_lang}")
             response.hangup()
             return Response(content=str(response), media_type="application/xml")
 
-    # 2. Detección de idioma universal multilingüe en tiempo real (<0.2ms)
-    lang = detect_customer_language(speech_result)
+    # 2. Detección de idioma universal multilingüe en tiempo real con retención de contexto (<0.2ms)
+    previous_lang = voice_call_languages.get(call_sid, "en")
+    new_detected_lang = detect_customer_language(speech_result)
+
+    # Si la conversación ya está en español (u otro idioma) y el cliente aporta datos cortos
+    # (dirección, números, ok, sí), mantenemos el idioma activo para evitar oscilaciones involuntarias.
+    if previous_lang != "en" and new_detected_lang == "en":
+        english_explicit = ["speak english", "in english", "english please", "can you speak english", "switch to english"]
+        if any(e in speech_result.lower() for e in english_explicit):
+            lang = "en"
+        else:
+            lang = previous_lang
+    else:
+        lang = new_detected_lang
+
     voice_call_languages[call_sid] = lang
 
     # 3. Transferencia a Despachador Humano / Técnico / Supervisor / Dueño (Alex) - Multilingüe

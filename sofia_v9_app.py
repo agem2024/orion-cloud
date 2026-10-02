@@ -91,8 +91,9 @@ CORPORATE INFORMATION AND IMMUTABLE RULES
    - Founder & Technical Director: Alex G. Espinosa (Master Plumber & Environmental Engineer)
 
 2. LANGUAGE PRIORITY & MULTILINGUAL SUPPORT:
-   - Primary Language: English (Default for all voice and text interactions).
-   - Secondary Language: Spanish (Seamlessly switch to Spanish if the caller speaks Spanish).
+   - Primary Language: English (Neutral Californian American English). Default for all voice and text interactions.
+   - Secondary Language: Spanish (Español Neutro Latinoamericano). Warm, polite, formal ('usted'), free of Iberianisms and local slangs. Seamlessly switch if caller speaks Spanish.
+   - Other Multilingual: Standard neutral dialects across all supported languages.
    - We are a premier multilingual plumbing service company serving Santa Clara County and the Bay Area.
 
 3. SERVICE COVERAGE AREA:
@@ -141,18 +142,19 @@ CORPORATE INFORMATION AND IMMUTABLE RULES
             )
             if resp.text:
                 return resp.text.strip()
-            return "Gracias por contactar a Morales Plumbing. ¿En qué le podemos colaborar?"
+            return "Thank you for contacting Morales Plumbing. How may we assist you today?"
         except Exception as e:
             logger.error(f"LLM Error: {e}")
-            return "Disculpe, nuestro sistema de inteligencia artificial está experimentando un ligero retraso. Un despachador se comunicará con usted."
+            return "Sorry, our automated dispatch system is experiencing a brief delay. A live dispatcher will assist you shortly."
 
-    def _trigger_human_transfer(self, reason: str) -> Dict[str, Any]:
+    def _trigger_human_transfer(self, reason: str, lang: str = "en") -> Dict[str, Any]:
         logger.warning(f"Initiating Human Transfer: {reason}")
+        msg = "Por favor manténgase en la línea. Le transfiero con nuestro despachador de guardia." if lang == "es" else "Please hold the line. Transferring you to our Morales Plumbing on-duty dispatcher."
         return {
             "status": "transferred",
             "transfer_number": self.config.HUMAN_DISPATCH_NUMBER,
             "reason": reason,
-            "audio_response_text": "Por favor, manténgase en la línea. Transfiriendo a nuestro equipo de despacho de Morales Plumbing."
+            "audio_response_text": msg
         }
 
 if __name__ == "__main__":
