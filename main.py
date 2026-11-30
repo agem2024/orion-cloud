@@ -2,6 +2,9 @@ import os
 import logging
 import httpx
 import re
+import time
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 
 # Cargar variables de entorno inmediatamente al arrancar
@@ -10,6 +13,14 @@ load_dotenv()
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from urllib.parse import quote
+from data_layer.local_store import (
+    log_message as store_log_message,
+    log_call_event as store_log_call_event,
+    save_local_appointment as store_save_appointment,
+    list_local_appointments as store_list_appointments,
+    get_recent_messages as store_get_messages,
+    get_recent_call_events as store_get_call_events,
+)
 
 # Configuración
 app = FastAPI()
@@ -18,18 +29,50 @@ app = FastAPI()
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("SOFIA_LIN_CLOUD")
 
-# ============ DATABASE INIT (SUPABASE PRINCIPAL) ============
+# ============ DATABASE INIT (SUPABASE PRINCIPAL + SQLITE LOCAL DURADERO) ============
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 
 if SUPABASE_URL and SUPABASE_KEY:
-    logger.info("[OK] Supabase DB configurado como Base de Datos Principal.")
+    logger.info("[OK] Supabase DB configurado como Base de Datos Principal (con respaldo SQLite local duradero).")
 else:
-    logger.warning("[AVISO] Supabase no configurado en variables de entorno.")
+    logger.warning("[AVISO] Supabase no configurado; operando con respaldo SQLite local duradero.")
 
 
-# ============ MEMORIA DE SESION DE VOZ ============
+# ============ MEMORIA DE SESION DE VOZ Y TTL ============
 call_sessions = {}
+session_last_seen: dict = {}
+SESSION_TTL_SECONDS = 3600
+
+# Saludo inicial oficial agil (Legal CPC § 632 + CSLB Lic. C-36 #1156542 + Multilingue)
+INITIAL_GREETING_EN = (
+    "Notice, this call may be recorded. Morales Plumbing, License C 36 number 1156542. "
+    "This is Sofia Lin, English and Spanish available. How can I help you today?"
+)
+
+
+def _get_california_time_context() -> str:
+    try:
+        now_pt = datetime.now(ZoneInfo("America/Los_Angeles"))
+        hour = now_pt.hour
+        period_en = "morning" if hour < 12 else ("afternoon" if hour < 18 else "evening")
+        period_es = "mañana" if hour < 12 else ("tarde" if hour < 18 else "noche")
+        return f"Local San Jose time: {now_pt.strftime('%Y-%m-%d %H:%M %Z')} (EN: {period_en}, ES: {period_es})"
+    except Exception:
+        return "Local San Jose time: Pacific Time"
+
+
+def _cleanup_stale_sessions() -> None:
+    now = time.time()
+    stale = [sid for sid, ts in list(session_last_seen.items()) if (now - ts) > SESSION_TTL_SECONDS]
+    for sid in stale:
+        session_last_seen.pop(sid, None)
+        text_sessions.pop(sid, None)
+        call_sessions.pop(sid, None)
+        if sid.startswith("phone_"):
+            voice_call_languages.pop(sid[6:], None)
+        else:
+            voice_call_languages.pop(sid, None)
 
 
 # CORS
@@ -78,9 +121,9 @@ CORPORATE INFORMATION AND IMMUTABLE RULES
      * NEVER repeat robotic scripts like "Soy Sofia Lin de MORALES PLUMBING... ¿En qué puedo ayudarte hoy con tu problema de plomería?".
      * NEVER say "como modelo de lenguaje", "sistema de IA", "asistente virtual", or corporate disclaimers in dialogue turns.
      * Speak with genuine human warmth, calm confidence, and active listening.
-     * Use natural conversational connectors and empathetic validation across all languages:
-       - In English (Neutral Californian): "Good afternoon! Happy to assist you today. Tell me, what plumbing issue are you experiencing?", "Oh, I completely understand, a leak like that can be quite stressful, but don't worry, we will take care of it right away", "Got it", "Wonderful", "Perfect".
-       - In Spanish (Español Neutro Latinoamericano): "¡Buenas tardes! Con mucho gusto le atiendo. Cuénteme, ¿qué problema o molestia tiene con sus tuberías?", "Entiendo perfectamente, qué molestia con esa fuga de agua, pero no se preocupe que de inmediato coordinamos la asistencia", "Claro que sí, con todo gusto", "Perfecto", "Excelente", "Listo".
+     * Use natural conversational connectors and empathetic validation across all languages (NEVER hardcode "Good afternoon" or "Buenas tardes" if it does not match the current Pacific Time; prefer time-neutral warm greetings like "Hello!" / "Hola, con mucho gusto le atiendo", and in Spanish NEVER use narrow regionalisms like "colonia" — use "dirección o ciudad"):
+       - In English (Neutral Californian): "Hello! Happy to assist you today. Tell me, what plumbing issue are you experiencing?", "Oh, I completely understand, a leak like that can be quite stressful, but don't worry, we will take care of it right away", "Got it", "Wonderful", "Perfect".
+       - In Spanish (Español Neutro Latinoamericano): "Hola, con mucho gusto le atiendo. Cuénteme, ¿qué problema tiene con sus tuberías?", "Entiendo perfectamente, qué molestia con esa fuga de agua, pero no se preocupe que de inmediato coordinamos la asistencia", "Claro que sí, con todo gusto", "Perfecto", "Excelente", "Listo".
        - In Chinese: "您好！漏水确实太让人头疼了，别担心，我们一定尽快帮您解决。请问具体是哪个管道在漏水呢？"
        - In Vietnamese: "Dạ xin chào quý khách! Ống nước rò rỉ quả thực rất bất tiện, quý khách đừng quá lo lắng, chúng tôi sẽ hỗ trợ xử lý ngay."
        - In Tagalog: "Magandang araw po! Naiintindihan ko po ang abala ng tagas ng tubig, huwag po kayong mag-alala, tutulungan namin kayo agad."
@@ -100,12 +143,21 @@ CORPORATE INFORMATION AND IMMUTABLE RULES
    - Step 8 (Time Window): Offer official time windows: 8-10 AM, 10-12 PM, 12-2 PM, 2-4 PM, 4-6 PM, or Immediate Emergency Service.
    - Step 9 (Confirmation & Official Code): Once all information is gathered, state the official confirmation code (e.g. MP-XXXX), confirm Plan Free ($0 Diagnostic Fee) under C-36 Lic. #1156542, and thank the customer.
 
-5. PRICING POLICIES (RED LINES):
+5. PRICING POLICIES & OFFICIAL MEMBERSHIP TIERS (RED LINES):
    - FORBIDDEN TO GIVE FIXED REPAIR PRICES OVER THE PHONE: Explain politely that under the California Plumbing Code (CPC), exact repair costs are determined after in-person technical evaluation.
-   - ZERO INVENTED FEES: Do not quote invented fees. Initial evaluation is covered under the Free Plan ($0 Diagnostic Fee).
+   - ZERO INVENTED FEES: Never quote invented fees (strictly prohibited to quote $85 diagnostic fees).
+   - OFFICIAL MEMBERSHIP PLANS:
+     * Plan Free ($0.00/mo): 3 on-site evaluations per year with $0 Diagnostic Fee + guaranteed formal written quote.
+     * Plan Standard ($19.99/mo): 10% discount on all PriceBook services + 1 annual preventative inspection.
+     * Plan Premium ($49.99/mo): 20% discount on all PriceBook services + 24/7 priority emergency dispatch with no surcharge + 2 VIP maintenance services (SeeSnake inspection + Tankless descaling).
 
-6. HUMAN DISPATCH TRANSFER:
-   - If the customer requests to speak with a human, the owner, or a live technician, calmly let them know you are transferring them right away to the direct dispatch line at (669) 234-2444.
+5B. CRITICAL EMERGENCY & LIFE-SAFETY PROTOCOLS (MANDATORY FIRST RESPONSE):
+   - GAS SMELL / GAS LEAK: Immediately instruct the customer to evacuate the building right away, NOT touch any electrical switches or lights, turn off the main gas valve at the meter only if safe, and call 911 / PG&E (1-800-743-5000) plus our direct emergency line (669) 234-2444.
+   - ACTIVE FLOODING / BURST PIPE (INUNDACION ACTIVA): Immediately instruct the customer FIRST to locate and close the Main Water Shutoff Valve (llave de paso principal de agua) right away to stop the water damage, while we urgently collect their address and dispatch an emergency plumber.
+
+6. HUMAN DISPATCH TRANSFER & OWNER SCREENING:
+   - If a plumbing customer requests to speak with a live technician or emergency dispatcher, transfer them right away to the direct dispatch line at (669) 234-2444.
+   - OWNER / OPERATIONS SCREENING (ANTI-SPAM): If an unknown caller asks for the owner, Alex, or operations WITHOUT stating a plumbing issue, ALWAYS ask politely what the call is regarding first. If they are selling leads, SEO, marketing, Angi/Angie's List, insurance, loans, or payroll inquiries, decline firmly ("We are not interested, thank you for calling." / "No estamos interesados, muchas gracias por llamar.") and DO NOT transfer.
 
 7. SERVICE COVERAGE AREA:
    - San Jose, Santa Clara, Sunnyvale, Cupertino, Mountain View, Campbell, Los Gatos, Milpitas, Morgan Hill, Gilroy, Palo Alto, Saratoga.
@@ -167,8 +219,21 @@ def sanitize_text_for_speech(text: str, lang: str = "en") -> str:
     # 3. Eliminar etiquetas entre corchetes tipo [ORDEN], [TICKET], [BOT], [AI], [CLIENTE], etc.
     s = re.sub(r'\[[A-Za-z0-9_\-\s]+\]', ' ', s)
     
-    # 4. Enlaces markdown [texto](url) -> texto
+    # 4. Enlaces markdown [texto](url) -> texto y URLs habladas limpiamente
     s = re.sub(r'\[([^\]]+)\]\([^\)]+\)', r'\1', s)
+    s = re.sub(
+        r'https?://(?:www\.)?morales-plumbing\.com\S*',
+        'morales plumbing punto com' if lang == 'es' else 'morales plumbing dot com',
+        s,
+        flags=re.IGNORECASE
+    )
+    s = re.sub(
+        r'\bwww\.morales-plumbing\.com\b',
+        'morales plumbing punto com' if lang == 'es' else 'morales plumbing dot com',
+        s,
+        flags=re.IGNORECASE
+    )
+    s = re.sub(r'https?://(?:www\.)?', '', s, flags=re.IGNORECASE)
     
     # 5. Numeros de telefono: convertir (669) 213-4422 o 669-213-4422 a bloques pronunciables sin guion ni parentesis: "669, 213, 4422"
     s = re.sub(r'(?:\+?1[\s\-\.]*)?\(?(\d{3})\)?[\s\-\.]+(\d{3})[\s\-\.]+(\d{4})', r'\1, \2, \3', s)
@@ -296,51 +361,64 @@ def detect_customer_language(text: str) -> str:
         return "tl"
 
     # Español (Secundario prioritario en California / Bay Area - Español Neutro Latinoamericano)
+    # NOTA: Sin palabras exclusivamente inglesas ('sink', 'boiler', 'wc') para evitar falsos positivos en ingles.
     es_words = [
         "hola", "buenos días", "buenos dias", "buenas tardes", "buenas noches", "buenas", "buenos",
         "que tal", "qué tal", "alo", "aló", "fuga", "gotera", "goteo", "agua", "tubería", "tuberia",
         "tuberias", "tuberías", "tubo", "tubos", "drenaje", "cañería", "caneria", "plomero", "fontanero",
-        "baño", "bano", "inodoro", "wc", "calentador", "boiler", "lavabo", "lavamanos", "fregadero",
-        "sink", "triturador", "regadera", "ducha", "llave", "valvula", "válvula", "alcantarillado",
+        "baño", "bano", "inodoro", "calentador", "lavabo", "lavamanos", "fregadero",
+        "triturador", "regadera", "ducha", "llave", "valvula", "válvula", "alcantarillado",
         "desague", "desagüe", "inundacion", "inundación", "precio", "costo", "cotización", "cotizacion",
         "cuanto", "cuánto", "cobran", "cita", "ayuda", "emergencia", "gracias", "señor", "senor",
         "casa", "rentando", "dueño", "dueno", "hablar", "tecnico", "técnico", "por favor", "quiero",
         "tengo", "necesito", "persona", "humano", "alguien", "supervisor", "despachador", "comunícame",
         "comunicame", "vivo", "atasco", "tapado", "bloqueado", "disculpe", "perdone", "si", "sí",
-        "claro", "inmueble", "departamento", "apartamento", "condominio"
+        "claro", "inmueble", "departamento", "apartamento", "condominio", "cocina", "servicio", "reparar"
     ]
-    if any(re.search(r'\b' + re.escape(w) + r'\b', lower) if len(w) <= 3 else w in lower for w in es_words):
-        return "es"
 
     # Portugués (Vocabulario distintivo: falar, vazamento, encanador, obrigado)
     pt_words = ["olá", "bom dia", "boa tarde", "boa noite", "vazamento", "torneira", "encanador", "esgoto", "entupido", "banheiro", "descarga", "quanto custa", "obrigado", "obrigada", "falar", "atendente", "despacho"]
-    if any(w in lower for w in pt_words):
-        return "pt"
 
     # Francés
     fr_words = ["bonjour", "bonsoir", "fuite", "tuyau", "tuyaux", "robinet", "évier", "evier", "toilette", "plombier", "plomberie", "débouchage", "debouchage", "combien", "aide", "merci", "s'il vous plaît", "sil vous plait", "parler", "humain", "technicien", "responsable"]
-    if any(w in lower for w in fr_words):
-        return "fr"
 
     # Alemán
-    de_words = ["hallo", "guten tag", "guten morgen", "leck", "wasser", "rohr", "rohrbruch", "klempner", "installateur", "abfluss", "verstopft", "toilette", "heizung", "hilfe", "bitte", "danke", "sprechen", "mensch", "techniker"]
-    if any(w in lower for w in de_words):
-        return "de"
+    de_words = ["hallo", "guten tag", "guten morgen", "leck", "wasser", "rohr", "rohrbruch", "klempner", "installateur", "abfluss", "verstopft", "heizung", "hilfe", "bitte", "danke", "sprechen", "mensch", "techniker"]
 
     # Italiano
-    it_words = ["buongiorno", "buonasera", "ciao", "perdita", "tubo", "tubatura", "rubinetto", "lavandino", "scarico", "otturato", "intasato", "idraulico", "bagno", "aiuto", "grazie", "parlare", "persona", "tecnico", "operatore"]
-    if any(w in lower for w in it_words):
-        return "it"
+    it_words = ["buongiorno", "buonasera", "ciao", "perdita", "tubatura", "rubinetto", "lavandino", "scarico", "otturato", "intasato", "idraulico", "bagno", "aiuto", "grazie", "parlare", "operatore"]
 
     # Inglés (Idioma Primario por defecto)
     en_words = [
         "hello", "hi", "hey", "good morning", "good afternoon", "good evening", "plumber", "plumbing",
         "leak", "leaking", "pipe", "pipes", "water", "drain", "clogged", "toilet", "sink", "faucet",
         "heater", "boiler", "emergency", "quote", "price", "appointment", "help", "address", "please",
-        "thanks", "thank you", "house", "owner", "renter", "commercial", "residential"
+        "thanks", "thank you", "house", "owner", "renter", "commercial", "residential", "kitchen",
+        "bathroom", "stopped", "working", "my", "need", "can you", "send", "tomorrow", "today", "smell", "gas"
     ]
-    if any(w in lower for w in en_words):
-        return "en"
+
+    def _score_words(word_list):
+        score = 0
+        for w in word_list:
+            if " " in w:
+                if w in lower:
+                    score += 2
+            elif re.search(r'\b' + re.escape(w) + r'\b', lower):
+                score += 1
+        return score
+
+    scores = {
+        "es": _score_words(es_words),
+        "pt": _score_words(pt_words),
+        "fr": _score_words(fr_words),
+        "de": _score_words(de_words),
+        "it": _score_words(it_words),
+        "en": _score_words(en_words),
+    }
+
+    best_lang = max(scores, key=lambda k: (scores[k], 1 if k == "en" else 0))
+    if scores[best_lang] > 0:
+        return best_lang
 
     # Default primario del sistema: Inglés Neutro Californiano
     return "en"
@@ -446,7 +524,13 @@ def call_llm_hybrid(user_prompt: str, system_prompt: str = _SOFIA_SYSTEM_PROMPT,
             for idx, g_key in enumerate(gemini_keys):
                 try:
                     g_client = genai.Client(api_key=g_key.strip())
-                    for g_model in ("gemini-flash-lite-latest", "gemini-flash-latest"):
+                    for g_model in (
+                        "gemini-flash-lite-latest",
+                        "gemini-2.5-flash-lite",
+                        "gemini-2.5-flash",
+                        "gemini-2.0-flash",
+                        "gemini-flash-latest",
+                    ):
                         try:
                             g_resp = g_client.models.generate_content(
                                 model=g_model,
@@ -470,19 +554,22 @@ def call_llm_hybrid(user_prompt: str, system_prompt: str = _SOFIA_SYSTEM_PROMPT,
             logger.warning(f"Aviso general Gemini en call_llm_hybrid: {ge}")
 
     if "language: es" in str(user_prompt).lower() or any(w in str(user_prompt).lower() for w in ["hola", "fuga", "plomero", "agua"]):
-        return "Gracias por comunicarse con Morales Plumbing (Lic. C-36 #1156542). Le atiende Sofia Lin. Por favor indíquenos en qué le podemos ayudar o llame a nuestra oficina al (669) 213-4422."
-    return "Thank you for contacting Morales Plumbing, License C 36 number 1156542 in San Jose. This is Sofia Lin. Please let us know how we can assist you, or call our direct line at (669) 213-4422."
+        return "Con mucho gusto le atiendo desde Morales Plumbing. Para coordinar la visita de nuestro técnico certificado, por favor indíqueme su dirección y teléfono, o llame a nuestro despacho directo al (669) 234-2444."
+    return "I would be glad to help you here at Morales Plumbing. To dispatch a certified technician, please share your service address and phone number, or call our direct dispatch line at (669) 234-2444."
 
 def sofia_chat(text: str, lang: str = "auto") -> str:
     """Motor de texto nativo de Sofia Lin con inteligencia exclusiva Google Gemini."""
+    actual_lang = detect_customer_language(text) if (not lang or lang == "auto") else lang
     try:
-        actual_lang = detect_customer_language(text) if (not lang or lang == "auto") else lang
-        prompt_with_lang = f"[Language: {actual_lang}]\n{text}"
-        return call_llm_hybrid(prompt_with_lang, _SOFIA_SYSTEM_PROMPT, max_tokens=350)
+        time_ctx = _get_california_time_context()
+        prompt_with_lang = f"[Language: {actual_lang}] [{time_ctx}]\n{text}"
+        reply = call_llm_hybrid(prompt_with_lang, _SOFIA_SYSTEM_PROMPT, max_tokens=350)
+        return reply
     except Exception as e:
         logger.error(f"Sofia chat error: {e}")
-        actual_lang = detect_customer_language(text) if (not lang or lang == "auto") else lang
-        return GOODBYE_PROMPTS.get(actual_lang, GOODBYE_PROMPTS["en"])
+        if actual_lang == "es":
+            return "Disculpe la demora, con mucho gusto le ayudamos en Morales Plumbing. ¿Me podría compartir su dirección y número de teléfono, o llamar al despacho directo (669) 234-2444?"
+        return "Thank you for your patience with Morales Plumbing. Could you please share your service address and callback number, or call our direct dispatch at (669) 234-2444?"
 
 # ============ MEMORIA DE CONVERSACIÓN POR CANAL DE TEXTO ============
 text_sessions: dict = {}  # {user_id: [{"role": ..., "content": ...}]}
@@ -495,15 +582,23 @@ def sofia_text_chat(text: str, user_id: str, lang: str = "auto") -> str:
     """
     import json as _json
 
+    # Limpieza periodica de sesiones vencidas y registro de actividad
+    _cleanup_stale_sessions()
+    session_last_seen[user_id] = time.time()
+
     # Detectar dinámicamente el idioma del usuario
     detected_lang = detect_customer_language(text)
     actual_lang = detected_lang if (not lang or lang in ("auto", "en") and detected_lang != "en") else lang
+
+    # Determinar canal para registro persistente de mensajes
+    channel_name = "phone" if user_id.startswith("phone_") else ("telegram" if user_id.startswith("tg_") else ("web" if user_id.startswith("web_") else "text"))
 
     # Iniciar historial si no existe
     if user_id not in text_sessions:
         text_sessions[user_id] = [{"role": "system", "content": _SOFIA_SYSTEM_PROMPT}]
 
     text_sessions[user_id].append({"role": "user", "content": text})
+    store_log_message(user_id, channel_name, "user", actual_lang, text)
 
     # --- Intentar extraer datos de cita del historial completo solo cuando hay datos suficientes ---
     history_text = "\n".join(
@@ -512,13 +607,15 @@ def sofia_text_chat(text: str, user_id: str, lang: str = "auto") -> str:
         if m["role"] != "system"
     )
     user_msgs = [m for m in text_sessions[user_id] if m["role"] == "user"]
-    should_try_extract = len(user_msgs) >= 2 and any(
+    has_address_signal = any(
         k in history_text.lower() for k in [
-            "@", ".com", "calle", "street", "ave", "avenue", "rd", "road", "dr", "drive",
+            "calle", "street", "ave", "avenue", "rd", "road", "dr", "drive",
             "blvd", "lane", "ct", "court", "way", "san jose", "santa clara", "sunnyvale",
             "mountain view", "milpitas", "campbell", "los gatos", "morgan hill", "gilroy"
         ]
     )
+    has_contact_signal = ("@" in history_text) or bool(re.search(r'\b\d{3}[\s\-\.]?\d{3}[\s\-\.]?\d{4}\b', history_text))
+    should_try_extract = (len(user_msgs) >= 3 and has_address_signal and has_contact_signal) or (len(user_msgs) >= 5 and has_address_signal)
 
     if should_try_extract:
         extract_prompt = f"""Analiza esta conversación de Morales Plumbing y extrae los datos completos de la cita de servicio según el protocolo operativo.
@@ -700,12 +797,15 @@ JSON:"""
             for m in text_sessions[user_id]
             if m["role"] != "system"
         )
+        time_ctx = _get_california_time_context()
         ai_reply = call_llm_hybrid(
             user_prompt=(
+                f"Context: {time_ctx}\n"
                 f"Conversation history:\n{conv_prompt}\n\n"
                 f"Directive for Sofia Lin:\n"
                 f"CRITICAL MULTILINGUAL DIRECTIVE: The customer's language is '{actual_lang}'. You MUST reply entirely in this language ({actual_lang}). "
                 f"Respond with natural, warm female customer care cadence. Do NOT use canned robot intros or repeat corporate scripts. "
+                f"If the customer reports active flooding or a burst pipe, FIRST instruct them to shut off the Main Water Shutoff Valve immediately. "
                 f"Be empathetic, active, and conversational like an experienced receptionist on a real phone call (1-2 short spoken sentences). "
                 f"Ask one single natural question to continue guiding the customer according to Morales Plumbing intake protocol:\n\nSofia Lin:"
             ),
@@ -713,10 +813,17 @@ JSON:"""
             max_tokens=800
         )
         text_sessions[user_id].append({"role": "assistant", "content": ai_reply})
+        store_log_message(user_id, channel_name, "assistant", actual_lang, ai_reply)
         return ai_reply
     except Exception as e:
         logger.error(f"Sofia text chat error: {e}")
-        return GOODBYE_PROMPTS.get(actual_lang, GOODBYE_PROMPTS["en"])
+        fallback_reply = (
+            "Con mucho gusto le ayudamos en Morales Plumbing. ¿Me podría indicar su dirección de servicio y número de teléfono para coordinar al técnico?"
+            if actual_lang == "es"
+            else "I would be glad to help you here at Morales Plumbing. Could you please share your service address and phone number so we can dispatch a technician?"
+        )
+        store_log_message(user_id, channel_name, "assistant", actual_lang, fallback_reply)
+        return fallback_reply
 
 
 # ============ URLS ACTUALIZADAS (Clonadas de orion-clean) ============
@@ -976,9 +1083,9 @@ async def api_tts_get(text: str = "", lang: str = "en"):
 
 @app.on_event("startup")
 async def preload_voice_assets():
-    """Precarga en memoria los mensajes de bienvenida y prompts fijos para latencia <1ms en llamadas Twilio"""
+    """Precarga en memoria los mensajes de bienvenida y prompts fijos para latencia <5ms en llamadas Twilio"""
     import hashlib
-    greeting_en = "Notice, this call may be recorded. Thank you for calling Morales Plumbing, License C 36 number 1156542 in San Jose. This is Sofia Lin. Multilingual assistance is available in Spanish or your preferred language. How may I help you today?"
+    greeting_en = INITIAL_GREETING_EN
     clean_en = sanitize_text_for_speech(greeting_en, "en")
     key_en = f"en_{hashlib.md5(clean_en.strip().encode('utf-8')).hexdigest()}"
     try:
@@ -994,17 +1101,21 @@ async def preload_voice_assets():
 @app.post("/api/chat")
 async def web_chat(request: Request):
     """Endpoint para el chatbot web XONA"""
+    lang = "auto"
     try:
         data = await request.json()
         message = data.get("message", "")
-        lang = data.get("lang", "es")  # Default: espanol
+        lang = data.get("lang", "auto") or "auto"
         
         if not message:
             error_msg = "Por favor envia un mensaje." if lang == "es" else "Please send a message."
             return {"response": error_msg, "error": True}
         
-        response = sofia_chat(message, lang)
-        return {"response": response, "error": False}
+        detected_lang = detect_customer_language(message) if lang == "auto" else lang
+        response = sofia_chat(message, detected_lang)
+        store_log_message("web_chat", "web", "user", detected_lang, message)
+        store_log_message("web_chat", "web", "assistant", detected_lang, response)
+        return {"response": response, "lang": detected_lang, "error": False}
     except Exception as e:
         logger.error(f"Web chat error: {e}")
         error_msg = "Error procesando la solicitud." if lang == "es" else "Error processing request."
@@ -1635,7 +1746,10 @@ def save_appointment(name: str, phone: str, email: str, address: str, status: st
             except Exception as sb_e:
                 logger.error(f"Error guardando en Supabase (activando fallback local): {sb_e}")
 
-        # Si Supabase no está configurado o falló la conexión, asegurar persistencia local
+        # Guardar siempre en SQLite local duradero (garantiza cero perdida de citas)
+        store_save_appointment(appointment)
+
+        # Si Supabase no está configurado o falló la conexión, mantener tambien archivo legacy JSON
         if not saved_in_supabase:
             appointments = []
             if os.path.exists(APPOINTMENTS_FILE):
@@ -1648,7 +1762,7 @@ def save_appointment(name: str, phone: str, email: str, address: str, status: st
             appointments.append(appointment)
             with open(APPOINTMENTS_FILE, 'w', encoding='utf-8') as f:
                 json.dump(appointments, f, indent=2, ensure_ascii=False)
-            logger.info(f"[CALENDAR] Cita guardada en PERSISTENCIA LOCAL: {name} (Código: {code})")
+            logger.info(f"[CALENDAR] Cita guardada en PERSISTENCIA LOCAL (SQLite + JSON): {name} (Código: {code})")
 
         # 1. Notificar por Telegram al Despachador / Técnico con INFORME DUAL COMPLETO
         try:
@@ -1819,13 +1933,15 @@ def save_appointment(name: str, phone: str, email: str, address: str, status: st
                 elif len(p_clean) == 11 and p_clean.startswith("1"):
                     p_clean = f"+{p_clean}"
                 
-                if p_clean.startswith("+1") and len(p_clean) == 12:
+                if p_clean.startswith("+1") and len(p_clean) == 12 and p_clean != tw_num:
                     sms_text = f"Morales Plumbing: Recibimos su solicitud (Ticket {code}). Un técnico certificado (Lic. C-36 #1156542) coordinará su visita. Central: (669) 213-4422."
                     try:
                         tw_cli.messages.create(body=sms_text, from_=tw_num, to=p_clean)
                         logger.info(f"[NOTIFICACION] SMS de confirmación enviado exitosamente al cliente {p_clean}")
                     except Exception as s_err:
                         logger.warning(f"Aviso SMS cliente: {s_err}")
+                elif p_clean == tw_num:
+                    logger.info("[NOTIFICACION] SMS omitido: telefono destino coincide con TWILIO_PHONE_NUMBER (evita Error 21266).")
         except Exception as tw_all_err:
             logger.warning(f"Aviso Twilio SMS general: {tw_all_err}")
 
@@ -1924,19 +2040,42 @@ def ask_voice_ai(user_input: str, call_sid: str, lang: str = "en") -> str:
         logger.error(f"Voice AI error: {e}")
         return "Sorry, technical issue." if lang == "en" else "Perdone, problema tecnico."
 
-# API endpoint para ver citas (accesible por otros bots)
+# API endpoint para ver citas reales (Supabase si disponible, o SQLite + JSON local)
 @app.get("/api/appointments")
-def get_appointments():
-    return {"appointments": []}
+def get_appointments(limit: int = 50):
+    source = "local_sqlite"
+    if SUPABASE_URL and SUPABASE_KEY:
+        try:
+            import requests as _req
+            headers = {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"}
+            r = _req.get(f"{SUPABASE_URL}/rest/v1/appointments?select=*&order=id.desc&limit={max(1, min(limit, 200))}", headers=headers, timeout=4)
+            if r.status_code == 200:
+                return {"source": "supabase", "count": len(r.json()), "appointments": r.json()}
+        except Exception as e:
+            logger.warning(f"Supabase no disponible en /api/appointments, usando respaldo local: {e}")
+    appts = store_list_appointments(limit=limit, legacy_json_path=APPOINTMENTS_FILE)
+    return {"source": source, "count": len(appts), "appointments": appts}
+
+@app.get("/api/messages")
+def get_saved_messages(session_id: str = None, limit: int = 50):
+    msgs = store_get_messages(session_id=session_id, limit=limit)
+    return {"count": len(msgs), "messages": msgs}
+
+@app.get("/api/call-events")
+def get_call_events(limit: int = 50):
+    events = store_get_call_events(limit=limit)
+    return {"count": len(events), "events": events}
 
 @app.get("/health/version")
 def health_version():
+    commit_sha = (os.getenv("RENDER_GIT_COMMIT") or os.getenv("GIT_COMMIT") or "local-20261130")[:7]
     return {
         "status": "ok",
-        "commit": "2e998c6",
+        "commit": commit_sha,
         "voice_engine": "twilio-gather-carrier-gemini",
         "telephony_stt": "twilio_speech_recognition",
-        "telephony_tts": "elevenlabs_multilingual_turbo"
+        "telephony_tts": "elevenlabs_multilingual_turbo",
+        "local_store": "sqlite_active"
     }
 
 # ============ TWILIO CARRIER VOICE ENDPOINTS (GEMINI + ELEVENLABS ENGINE) ============
@@ -2195,13 +2334,17 @@ async def get_latest_recordings_player(request: Request):
 @app.api_route("/incoming-call", methods=["GET", "POST"])
 async def incoming_call_ws(request: Request):
     """Controlador Maestro de Voz Sofia Lin - Morales Plumbing"""
+    call_sid = None
+    from_num = ""
     try:
         form_data = await request.form() if request.method == "POST" else {}
         call_sid = form_data.get("CallSid") or request.query_params.get("CallSid")
+        from_num = form_data.get("From") or request.query_params.get("From") or ""
         if call_sid:
             base_url = _get_base_url(request)
             import threading
             threading.Thread(target=_start_call_recording_bg, args=(call_sid, base_url), daemon=True).start()
+            store_log_call_event(call_sid, from_num, "incoming", "en", "Call answered at /incoming-call")
     except Exception as e:
         logger.warning(f"Aviso captura CallSid: {e}")
 
@@ -2209,8 +2352,9 @@ async def incoming_call_ws(request: Request):
     base_url = _get_base_url(request)
     if call_sid:
         voice_call_languages[call_sid] = "en"
+        session_last_seen[f"phone_{call_sid}"] = time.time()
     
-    # Saludo inicial en Inglés Neutro Californiano (Legal CPC § 632 + CSLB Lic. C-36 #1156542 + Multilingüe)
+    # Saludo inicial agil en Inglés Neutro Californiano (Legal CPC § 632 + CSLB Lic. C-36 #1156542 + Multilingüe)
     gather = Gather(
         input="speech",
         action=f"{base_url}/voice/process-turn",
@@ -2221,7 +2365,7 @@ async def incoming_call_ws(request: Request):
         timeout=5
     )
     import urllib.parse
-    greeting = "Notice, this call may be recorded. Thank you for calling Morales Plumbing, License C 36 number 1156542 in San Jose. This is Sofia Lin. Multilingual assistance is available in Spanish or your preferred language. How may I help you today?"
+    greeting = INITIAL_GREETING_EN
     gather.play(f"{base_url}/voice/tts?text={urllib.parse.quote(greeting)}&lang=en")
 
     response.append(gather)
@@ -2231,13 +2375,17 @@ async def incoming_call_ws(request: Request):
 @app.api_route("/voice/incoming", methods=["GET", "POST"])
 async def voice_incoming_direct(request: Request):
     """Endpoint directo de telefonia de alta fidelidad"""
+    call_sid = None
+    from_num = ""
     try:
         form_data = await request.form() if request.method == "POST" else {}
         call_sid = form_data.get("CallSid") or request.query_params.get("CallSid")
+        from_num = form_data.get("From") or request.query_params.get("From") or ""
         if call_sid:
             base_url = _get_base_url(request)
             import threading
             threading.Thread(target=_start_call_recording_bg, args=(call_sid, base_url), daemon=True).start()
+            store_log_call_event(call_sid, from_num, "incoming", "en", "Call answered at /voice/incoming")
     except Exception as e:
         logger.warning(f"Aviso captura CallSid: {e}")
 
@@ -2245,8 +2393,9 @@ async def voice_incoming_direct(request: Request):
     base_url = _get_base_url(request)
     if call_sid:
         voice_call_languages[call_sid] = "en"
+        session_last_seen[f"phone_{call_sid}"] = time.time()
     
-    # Saludo inicial en Inglés Neutro Californiano
+    # Saludo inicial agil en Inglés Neutro Californiano
     gather = Gather(
         input="speech",
         action=f"{base_url}/voice/process-turn",
@@ -2257,7 +2406,7 @@ async def voice_incoming_direct(request: Request):
         timeout=5
     )
     import urllib.parse
-    greeting = "Notice, this call may be recorded. Thank you for calling Morales Plumbing, License C 36 number 1156542 in San Jose. This is Sofia Lin. Multilingual assistance is available in Spanish or your preferred language. How may I help you today?"
+    greeting = INITIAL_GREETING_EN
     gather.play(f"{base_url}/voice/tts?text={urllib.parse.quote(greeting)}&lang=en")
 
     response.append(gather)
@@ -2319,48 +2468,83 @@ async def voice_process_turn(request: Request):
 
     voice_call_languages[call_sid] = lang
 
-    # 3. Transferencia a Despachador Humano / Técnico / Supervisor / Dueño (Alex) - Multilingüe
-    transfer_triggers = [
-        # Español
-        "hablar con un tecnico", "comunicame con un tecnico", "tecnico en vivo", "plomero en vivo",
-        "hablar con el supervisor", "comunicame con el supervisor", "con el supervisor",
-        "hablar con el despachador", "comunicame con el despachador", "despachador humano",
-        "hablar con una persona", "hablar con un humano", "pasar a un humano", "atencion humana",
-        "hablar con alguien", "comunicame con alguien", "operador en vivo", "transferirme", "transferir",
-        "hablar con alex", "comunicame con alex", "transferir con alex", "pasar a alex",
-        "alex el dueño", "alex el ceo", "con el dueño alex", "con el señor alex",
-        "hablar con el dueño", "comunicame con el dueño", "hablar con el ceo", "comunicame con el ceo",
-        # Inglés
-        "speak to a human", "talk to a person", "talk to human", "speak with a human",
-        "transfer me to a human", "transfer to a human", "human dispatcher", "transfer to dispatcher",
-        "speak with a technician", "talk to a technician", "speak to supervisor", "talk to supervisor",
-        "transfer to supervisor", "live agent", "representative", "live operator", "live person",
-        "real person", "dispatcher", "transfer me", "talk to the owner", "speak to the owner",
-        "talk to alex the owner", "speak to alex", "talk to ceo",
-        # Chino (Mandarín/Cantonés)
-        "转人工", "人工客服", "找主管", "找老板", "跟技术员说话", "找人接电话",
-        # Vietnamita
-        "gặp người thật", "nhân viên hỗ trợ", "nói chuyện với quản lý", "kỹ thuật viên", "chuyển máy",
-        # Tagalog
-        "makausap ang tao", "live agent", "tagapamahala", "mekaniko", "may-ari",
-        # Francés
-        "parler à un humain", "agent en direct", "technicien", "responsable", "propriétaire",
-        # Portugués
-        "falar com um humano", "atendente humano", "falar com o dono", "falar com tecnico",
-        # Alemán
-        "mit einem menschen sprechen", "live-agent", "techniker sprechen", "inhaber",
-        # Ruso
-        "поговорить с человеком", "живой оператор", "техник", "начальник", "перевести звонок",
-        # Árabe
-        "التحدث مع موظف", "التحدث مع إنسان", "فني", "المشرف"
-    ]
+    # 3. Filtro Anti-Spam / Telemarketing y Transferencia Inteligente a Despachador Humano
     import unicodedata
     speech_clean_accents = ''.join(
         c for c in unicodedata.normalize('NFD', speech_result.lower())
         if unicodedata.category(c) != 'Mn'
     )
     speech_lower = speech_result.lower()
-    if any(t in speech_lower or t in speech_clean_accents for t in transfer_triggers):
+
+    # 3A. Bloqueo inmediato de telemarketing, ventas de leads (Angi/SEO/seguros) y spam
+    spam_keywords = [
+        "angi", "angie's list", "angies list", "homeadvisor", "yelp ads", "seo", "google ranking",
+        "first page", "marketing agency", "digital marketing", "web design", "business loan",
+        "merchant cash", "unanswered demand", "take on more demand", "lead generation",
+        "buy leads", "selling leads", "insurance quote", "payroll services", "telemarketing",
+        "agencia de marketing", "posicionamiento", "venta de leads", "prestamo comercial"
+    ]
+    if any(sk in speech_lower or sk in speech_clean_accents for sk in spam_keywords):
+        store_log_call_event(call_sid, from_number, "spam_blocked", lang, speech_result)
+        decline_text = (
+            "No estamos interesados, muchas gracias por llamar."
+            if lang == "es"
+            else "We are not interested, thank you for calling."
+        )
+        import urllib.parse
+        response.play(f"{base_url}/voice/tts?text={urllib.parse.quote(decline_text)}&lang={lang}")
+        response.hangup()
+        return Response(content=str(response), media_type="application/xml")
+
+    # 3B. Transferencia directa a despacho/tecnico/emergencia (sin bloquear clientes reales)
+    direct_transfer_triggers = [
+        # Español
+        "hablar con un tecnico", "comunicame con un tecnico", "tecnico en vivo", "plomero en vivo",
+        "hablar con el supervisor", "comunicame con el supervisor", "con el supervisor",
+        "hablar con el despachador", "comunicame con el despachador", "despachador humano",
+        "hablar con una persona", "hablar con un humano", "pasar a un humano", "atencion humana",
+        "hablar con alguien", "comunicame con alguien", "operador en vivo", "transferirme", "transferir",
+        # Inglés
+        "speak to a human", "talk to a person", "talk to human", "speak with a human",
+        "transfer me to a human", "transfer to a human", "human dispatcher", "transfer to dispatcher",
+        "speak with a technician", "talk to a technician", "speak to supervisor", "talk to supervisor",
+        "transfer to supervisor", "live agent", "representative", "live operator", "live person",
+        "real person", "dispatcher", "transfer me",
+        # Chino (Mandarín/Cantonés)
+        "转人工", "人工客服", "找主管", "跟技术员说话", "找人接电话",
+        # Vietnamita
+        "gặp người thật", "nhân viên hỗ trợ", "nói chuyện với quản lý", "kỹ thuật viên", "chuyển máy",
+        # Tagalog
+        "makausap ang tao", "tagapamahala", "mekaniko",
+        # Francés
+        "parler à un humain", "agent en direct", "technicien", "responsable",
+        # Portugués
+        "falar com um humano", "atendente humano", "falar com tecnico",
+        # Alemán
+        "mit einem menschen sprechen", "live-agent", "techniker sprechen",
+        # Ruso
+        "поговорить с человеком", "живой оператор", "техник", "начальник", "перевести звонок",
+        # Árabe
+        "التحدث مع موظف", "التحدث مع إنسان", "فني", "المشرف"
+    ]
+
+    # 3C. Peticiones genericas de "hablar con el dueno / CEO / Alex" requieren filtrado previo en Turno 1
+    owner_triggers = [
+        "hablar con alex", "comunicame con alex", "transferir con alex", "pasar a alex",
+        "alex el dueno", "alex el ceo", "con el dueno alex", "con el senor alex",
+        "hablar con el dueno", "comunicame con el dueno", "hablar con el ceo", "comunicame con el ceo",
+        "talk to the owner", "speak to the owner", "talk to alex", "speak to alex", "talk to ceo",
+        "找老板", "may-ari", "propriétaire", "falar com o dono", "inhaber"
+    ]
+
+    user_session_id = f"phone_{call_sid}"
+    prev_user_turns = len([m for m in text_sessions.get(user_session_id, []) if m.get("role") == "user"])
+
+    is_direct_transfer = any(t in speech_lower or t in speech_clean_accents for t in direct_transfer_triggers)
+    is_owner_request = any(t in speech_lower or t in speech_clean_accents for t in owner_triggers)
+
+    if is_direct_transfer or (is_owner_request and prev_user_turns >= 1):
+        store_log_call_event(call_sid, from_number, "transfer_human", lang, speech_result)
         transfer_text = TRANSFER_PROMPTS.get(lang, TRANSFER_PROMPTS["en"])
         import urllib.parse
         response.play(f"{base_url}/voice/tts?text={urllib.parse.quote(transfer_text)}&lang={lang}")
@@ -2370,7 +2554,7 @@ async def voice_process_turn(request: Request):
         return Response(content=str(response), media_type="application/xml")
 
     # 4. Procesar respuesta conversacional con Sofia Lin en el idioma detectado
-    user_session_id = f"phone_{call_sid}"
+    store_log_call_event(call_sid, from_number, "turn", lang, speech_result)
     bot_reply = sofia_text_chat(speech_result, user_id=user_session_id, lang=lang)
 
     # 5. Adaptacion a cadencia hablada natural para llamadas telefonicas
