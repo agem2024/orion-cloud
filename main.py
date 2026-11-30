@@ -2972,3 +2972,265 @@ def api_sales_tax(zip_code: str):
 def api_diagnostic():
     return run_full_public_services_diagnostic()
 
+
+
+# ==============================================================================
+# MORALES PLUMBING WEB - SECURE BACKEND ENDPOINTS (P0-P3, $0/MO RENDER TIER)
+# Endpoints consumidos por morales-plumbing.com (GitHub Pages + Firebase Spark):
+#   POST /dispatchTelegramNotification
+#   POST /karlaChatProxy
+#   POST /karlaTtsProxy
+#   POST /createCheckoutSession
+#   POST /stripeWebhook
+#   POST /createBillingPortalSession
+# ==============================================================================
+import httpx as _mp_httpx
+from fastapi.responses import JSONResponse as _MPJSONResponse
+
+def _mp_sanitize(val, max_len: int = 2500) -> str:
+    return str(val or "").replace("\x00", "").strip()[:max_len]
+
+
+@app.post("/dispatchTelegramNotification")
+async def mp_dispatch_telegram_notification(request: Request):
+    try:
+        body = await request.json()
+        clean_text = _mp_sanitize(body.get("text", ""), 3500)
+        event_type = _mp_sanitize(body.get("eventType", "notification"), 64)
+        if not clean_text:
+            return _MPJSONResponse({"error": "Missing notification text"}, status_code=400)
+
+        bot_token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+        chat_id = (os.getenv("TELEGRAM_OWNER_ID") or os.getenv("TELEGRAM_CHAT_ID") or "").strip()
+        if not bot_token or not chat_id:
+            return _MPJSONResponse({"error": "Telegram not configured on server"}, status_code=503)
+
+        async with _mp_httpx.AsyncClient(timeout=10.0) as client:
+            tg_resp = await client.post(
+                f"https://api.telegram.org/bot{bot_token}/sendMessage",
+                json={"chat_id": chat_id, "text": clean_text, "parse_mode": "Markdown"},
+            )
+            tg_data = tg_resp.json()
+            if not tg_resp.is_success or not tg_data.get("ok"):
+                logger.error(f"[dispatchTelegramNotification] Telegram error: {tg_data}")
+                return _MPJSONResponse({"error": "Telegram gateway rejected message"}, status_code=502)
+
+        return {"success": True, "eventType": event_type}
+    except Exception as e:
+        logger.error(f"[dispatchTelegramNotification] Error: {e}")
+        return _MPJSONResponse({"error": "Internal dispatch error"}, status_code=500)
+
+
+@app.post("/karlaChatProxy")
+async def mp_karla_chat_proxy(request: Request):
+    try:
+        body = await request.json()
+        messages = body.get("messages") or []
+        system_prompt = _mp_sanitize(body.get("systemPrompt", ""), 12000)
+        model = _mp_sanitize(body.get("model", "gemini-2.5-flash"), 64) or "gemini-2.5-flash"
+        if not isinstance(messages, list) or len(messages) == 0:
+            return _MPJSONResponse({"error": "Messages array is required"}, status_code=400)
+
+        api_keys = [
+            k for k in [
+                (os.getenv("GEMINI_API_KEY") or os.getenv("GEMINI_KEY") or "").strip(),
+                (os.getenv("GEMINI_API_KEY_BACKUP") or os.getenv("GEMINI_KEY_BACKUP") or "").strip(),
+            ] if k
+        ]
+        if not api_keys:
+            return _MPJSONResponse({"error": "GEMINI_API_KEY not configured"}, status_code=503)
+
+        contents = [
+            {
+                "role": "user" if m.get("role") == "user" else "model",
+                "parts": [{"text": _mp_sanitize(m.get("content", ""), 2000)}],
+            }
+            for m in messages[-16:]
+        ]
+        payload = {
+            "contents": contents,
+            "generationConfig": {"temperature": 0.7, "maxOutputTokens": 512},
+        }
+        if system_prompt:
+            payload["system_instruction"] = {"parts": [{"text": system_prompt}]}
+
+        last_err = "Upstream AI error"
+        async with _mp_httpx.AsyncClient(timeout=15.0) as client:
+            for key in api_keys:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+                resp = await client.post(url, json=payload)
+                data = resp.json()
+                if resp.is_success:
+                    reply = (
+                        data.get("candidates", [{}])[0]
+                        .get("content", {})
+                        .get("parts", [{}])[0]
+                        .get("text", "")
+                    )
+                    return {"reply": reply}
+                last_err = data.get("error", {}).get("message", f"HTTP {resp.status_code}")
+
+        return _MPJSONResponse({"error": last_err}, status_code=502)
+    except Exception as e:
+        logger.error(f"[karlaChatProxy] Error: {e}")
+        return _MPJSONResponse({"error": "Internal AI proxy error"}, status_code=500)
+
+
+@app.post("/karlaTtsProxy")
+async def mp_karla_tts_proxy(request: Request):
+    try:
+        body = await request.json()
+        clean_text = _mp_sanitize(body.get("text", ""), 800)
+        lang = _mp_sanitize(body.get("lang", "es"), 8) or "es"
+        if not clean_text:
+            return _MPJSONResponse({"error": "Text is required"}, status_code=400)
+
+        api_key = (os.getenv("GOOGLE_TTS_API_KEY") or "").strip()
+        if not api_key:
+            return _MPJSONResponse({"error": "GOOGLE_TTS_API_KEY not configured"}, status_code=503)
+
+        voice_map = {
+            "es": {"languageCode": "es-US", "name": "es-US-Neural2-A", "ssmlGender": "FEMALE"},
+            "en": {"languageCode": "en-US", "name": "en-US-Neural2-F", "ssmlGender": "FEMALE"},
+            "zh": {"languageCode": "cmn-CN", "name": "cmn-CN-Wavenet-A", "ssmlGender": "FEMALE"},
+            "vi": {"languageCode": "vi-VN", "name": "vi-VN-Wavenet-A", "ssmlGender": "FEMALE"},
+            "tl": {"languageCode": "fil-PH", "name": "fil-PH-Wavenet-A", "ssmlGender": "FEMALE"},
+            "hi": {"languageCode": "hi-IN", "name": "hi-IN-Wavenet-A", "ssmlGender": "FEMALE"},
+        }
+        voice = voice_map.get(lang, voice_map["es"])
+
+        async with _mp_httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                f"https://texttospeech.googleapis.com/v1/text:synthesize?key={api_key}",
+                json={
+                    "input": {"text": clean_text},
+                    "voice": voice,
+                    "audioConfig": {"audioEncoding": "MP3", "speakingRate": 0.96, "pitch": 0.0},
+                },
+            )
+            data = resp.json()
+            if resp.is_success and data.get("audioContent"):
+                return {"audioContent": data["audioContent"]}
+            return _MPJSONResponse({"error": data.get("error", {}).get("message", "TTS failed")}, status_code=resp.status_code)
+    except Exception as e:
+        logger.error(f"[karlaTtsProxy] Error: {e}")
+        return _MPJSONResponse({"error": "Internal TTS proxy error"}, status_code=500)
+
+
+@app.post("/createCheckoutSession")
+async def mp_create_checkout_session(request: Request):
+    try:
+        body = await request.json()
+        stripe_key = (os.getenv("STRIPE_SECRET_KEY") or "").strip()
+        if not stripe_key:
+            return _MPJSONResponse(
+                {
+                    "success": False,
+                    "message": "Stripe pendiente de activacion en servidor. Puedes pagar via Zelle a moralesplumbing026@gmail.com | (669) 213-4422.",
+                },
+                status_code=503,
+            )
+
+        import stripe as _stripe
+        _stripe.api_key = stripe_key
+        uid = _mp_sanitize(body.get("uid", ""), 128)
+        email = _mp_sanitize(body.get("customerEmail", ""), 160) or None
+
+        if body.get("type") == "subscription":
+            tier = "premium" if body.get("tier") == "premium" else "standard"
+            unit_amount = 4999 if tier == "premium" else 1999
+            plan_name = "Morales Plumbing - Membresia Premium" if tier == "premium" else "Morales Plumbing - Membresia Standard"
+            plan_desc = (
+                "20% de descuento en servicios + 2 inspecciones preventivas anuales."
+                if tier == "premium"
+                else "10% de descuento en servicios + 1 inspeccion preventiva anual."
+            )
+            session = _stripe.checkout.Session.create(
+                payment_method_types=["card"],
+                mode="subscription",
+                customer_email=email,
+                client_reference_id=uid or None,
+                line_items=[{
+                    "price_data": {
+                        "currency": "usd",
+                        "product_data": {"name": plan_name, "description": plan_desc},
+                        "unit_amount": unit_amount,
+                        "recurring": {"interval": "month"},
+                    },
+                    "quantity": 1,
+                }],
+                success_url=_mp_sanitize(body.get("successUrl") or f"https://morales-plumbing.com/?payment_success=true&tier={tier}", 300),
+                cancel_url=_mp_sanitize(body.get("cancelUrl") or "https://morales-plumbing.com/?payment_cancelled=true", 300),
+                metadata={"uid": uid, "tier": tier, "customerName": _mp_sanitize(body.get("customerName", ""), 120)},
+                subscription_data={"metadata": {"uid": uid, "tier": tier}},
+            )
+        else:
+            amount_dollars = max(1.0, min(50000.0, float(body.get("amount") or 50)))
+            session = _stripe.checkout.Session.create(
+                payment_method_types=["card"],
+                mode="payment",
+                customer_email=email,
+                client_reference_id=uid or None,
+                line_items=[{
+                    "price_data": {
+                        "currency": "usd",
+                        "product_data": {"name": _mp_sanitize(body.get("description") or "Servicio de Plomeria Profesional - Morales Plumbing", 160)},
+                        "unit_amount": int(round(amount_dollars * 100)),
+                    },
+                    "quantity": 1,
+                }],
+                success_url=_mp_sanitize(body.get("successUrl") or "https://morales-plumbing.com/?service_payment_success=true", 300),
+                cancel_url=_mp_sanitize(body.get("cancelUrl") or "https://morales-plumbing.com/?payment_cancelled=true", 300),
+                metadata={"uid": uid, "type": "custom_payment"},
+            )
+
+        return {"success": True, "sessionId": session.id, "url": session.url}
+    except Exception as e:
+        logger.error(f"[createCheckoutSession] Error: {e}")
+        return _MPJSONResponse({"error": str(e)}, status_code=500)
+
+
+@app.post("/stripeWebhook")
+async def mp_stripe_webhook(request: Request):
+    try:
+        stripe_key = (os.getenv("STRIPE_SECRET_KEY") or "").strip()
+        webhook_secret = (os.getenv("STRIPE_WEBHOOK_SECRET") or "").strip()
+        if not stripe_key or not webhook_secret:
+            return _MPJSONResponse({"error": "Stripe webhook not configured"}, status_code=503)
+
+        import stripe as _stripe
+        _stripe.api_key = stripe_key
+        raw_body = await request.body()
+        sig = request.headers.get("stripe-signature", "")
+        event = _stripe.Webhook.construct_event(raw_body, sig, webhook_secret)
+        ev_type = event.get("type", "")
+        obj = event.get("data", {}).get("object", {})
+        logger.info(f"[stripeWebhook] Verified event: {ev_type}")
+        return {"received": True, "type": ev_type, "id": obj.get("id")}
+    except Exception as e:
+        logger.error(f"[stripeWebhook] Error: {e}")
+        return _MPJSONResponse({"error": f"Webhook Error: {e}"}, status_code=400)
+
+
+@app.post("/createBillingPortalSession")
+async def mp_create_billing_portal_session(request: Request):
+    try:
+        stripe_key = (os.getenv("STRIPE_SECRET_KEY") or "").strip()
+        if not stripe_key:
+            return _MPJSONResponse({"error": "Stripe no activado todavia. Escribenos a moralesplumbing026@gmail.com."}, status_code=503)
+
+        body = await request.json()
+        customer_id = _mp_sanitize(body.get("customerId", ""), 128)
+        if not customer_id:
+            return _MPJSONResponse({"error": "No se encontro una suscripcion Stripe activa. Escribenos a moralesplumbing026@gmail.com."}, status_code=404)
+
+        import stripe as _stripe
+        _stripe.api_key = stripe_key
+        portal = _stripe.billing_portal.Session.create(
+            customer=customer_id,
+            return_url=_mp_sanitize(body.get("returnUrl") or "https://morales-plumbing.com/", 300),
+        )
+        return {"url": portal.url}
+    except Exception as e:
+        logger.error(f"[createBillingPortalSession] Error: {e}")
+        return _MPJSONResponse({"error": str(e)}, status_code=500)
