@@ -1705,12 +1705,14 @@ Devuelve ÚNICAMENTE un JSON con:
         }
 
 def create_google_calendar_event(name: str, phone: str, address: str, diagnosis: str, scheduled_time: str, code: str, is_emergency: bool = False):
-    """Inserta la cita agendada en Google Calendar oficial de Morales Plumbing (soporta archivo o env var)"""
+    """Inserta la cita agendada en Google Calendar oficial de Morales Plumbing (soporta archivo, Secret File Render o env var JSON)"""
     creds_file = os.getenv('GOOGLE_APPLICATION_CREDENTIALS', 'serviceAccountKey.json')
+    secret_file_render = '/etc/secrets/serviceAccountKey.json'
     creds_env_json = os.getenv('serviceAccountKey.json') or os.getenv('GOOGLE_SERVICE_ACCOUNT_JSON')
     calendar_id = os.getenv('GOOGLE_CALENDAR_ID', 'moralesplumbing026@gmail.com')
-    
-    if (not os.path.exists(creds_file) and not creds_env_json) or not calendar_id:
+
+    active_file = creds_file if os.path.exists(creds_file) else (secret_file_render if os.path.exists(secret_file_render) else None)
+    if (not active_file and not creds_env_json) or not calendar_id:
         logger.warning("Google Calendar credentials no disponibles.")
         return None
 
@@ -1720,13 +1722,18 @@ def create_google_calendar_event(name: str, phone: str, address: str, diagnosis:
         import datetime
         import json as _cal_json
 
-        if os.path.exists(creds_file):
+        if active_file:
             creds = service_account.Credentials.from_service_account_file(
-                creds_file, scopes=['https://www.googleapis.com/auth/calendar']
+                active_file, scopes=['https://www.googleapis.com/auth/calendar']
             )
         else:
+            raw_json = creds_env_json.strip()
+            if raw_json and not raw_json.startswith("{"):
+                raw_json = "{\n" + raw_json
+            if raw_json and not raw_json.endswith("}"):
+                raw_json = raw_json + "\n}"
             creds = service_account.Credentials.from_service_account_info(
-                _cal_json.loads(creds_env_json), scopes=['https://www.googleapis.com/auth/calendar']
+                _cal_json.loads(raw_json), scopes=['https://www.googleapis.com/auth/calendar']
             )
         service = build('calendar', 'v3', credentials=creds)
 
@@ -1775,20 +1782,81 @@ def create_google_calendar_event(name: str, phone: str, address: str, diagnosis:
         logger.error(f"Error insertando evento en Google Calendar: {e}")
         return None
 
+def _send_email_universal(to_email: str, subject: str, text_body: str = "", html_body: str = "") -> bool:
+    """
+    Motor universal de correo:
+    1. Principal (Cloud/Render): Resend API sobre HTTPS puerto 443 (inmune a bloqueo SMTP).
+    2. Respaldo (Local): Gmail SMTP puerto 587 STARTTLS.
+    """
+    import requests as _req
+    import smtplib
+    from email.mime.text import MIMEText
+    from email.mime.multipart import MIMEMultipart
+
+    if not to_email or "@" not in str(to_email):
+        return False
+
+    # 1. Resend API (HTTPS 443)
+    resend_key = (os.getenv("RESEND_API_KEY") or "").strip()
+    if resend_key:
+        try:
+            from_addr = (os.getenv("RESEND_FROM_EMAIL") or "Morales Plumbing <onboarding@resend.dev>").strip()
+            payload = {
+                "from": from_addr,
+                "to": [str(to_email).strip()],
+                "subject": subject,
+            }
+            if html_body:
+                payload["html"] = html_body
+            if text_body:
+                payload["text"] = text_body
+            r = _req.post(
+                "https://api.resend.com/emails",
+                headers={
+                    "Authorization": f"Bearer {resend_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=12,
+            )
+            if r.status_code in (200, 201):
+                logger.info(f"[EMAIL-RESEND] Correo enviado por HTTPS a {to_email}: {subject[:60]}")
+                return True
+            logger.warning(f"[EMAIL-RESEND] HTTP {r.status_code}: {r.text[:200]}")
+        except Exception as re_err:
+            logger.warning(f"[EMAIL-RESEND] Aviso error Resend: {re_err}")
+
+    # 2. Respaldo Gmail SMTP (funciona en local / servidores con puerto 587 abierto)
+    email_user = (os.getenv("EMAIL_USER") or "").strip()
+    email_pass = (os.getenv("EMAIL_PASS") or "").strip()
+    if email_user and email_pass:
+        try:
+            msg = MIMEMultipart("alternative")
+            msg["From"] = f"Morales Plumbing <{email_user}>"
+            msg["To"] = str(to_email).strip()
+            msg["Subject"] = subject
+            if text_body:
+                msg.attach(MIMEText(text_body, "plain"))
+            if html_body:
+                msg.attach(MIMEText(html_body, "html"))
+            server = smtplib.SMTP("smtp.gmail.com", 587, timeout=10)
+            server.starttls()
+            server.login(email_user, email_pass)
+            server.sendmail(email_user, str(to_email).strip(), msg.as_string())
+            server.quit()
+            logger.info(f"[EMAIL-SMTP] Correo enviado por SMTP a {to_email}: {subject[:60]}")
+            return True
+        except Exception as smtp_err:
+            logger.error(f"Error enviando Email (SMTP): {smtp_err}")
+
+    return False
+
+
 def _send_partial_lead_email(call_sid: str, from_number: str, lang: str, summary_text: str):
     """Envia alerta por correo al owner cuando una llamada real reporta un problema pero cuelga sin agendar."""
     try:
-        import smtplib
-        from email.mime.text import MIMEText
-        from email.mime.multipart import MIMEMultipart
-        email_user = os.getenv("EMAIL_USER")
-        email_pass = os.getenv("EMAIL_PASS")
-        if not (email_user and email_pass):
-            return
-        msg = MIMEMultipart()
-        msg["From"] = f"Morales Plumbing Dispatch <{email_user}>"
-        msg["To"] = email_user
-        msg["Subject"] = f"[LEAD PARCIAL] Llamada sin cita completada - {from_number} ({call_sid[-6:]})"
+        owner_email = os.getenv("EMAIL_USER", "moralesplumbing026@gmail.com")
+        subject = f"[LEAD PARCIAL] Llamada sin cita completada - {from_number} ({call_sid[-6:]})"
         body = (
             f"MORALES PLUMBING - ALERTA DE LEAD PARCIAL (DEVOLVER LLAMADA)\n"
             f"============================================================\n\n"
@@ -1799,13 +1867,7 @@ def _send_partial_lead_email(call_sid: str, from_number: str, lang: str, summary
             f"{summary_text[:1500]}\n\n"
             f"Licencia: CSLB C-36 #1156542 | Central: (669) 213-4422 | Despacho: (669) 234-2444\n"
         )
-        msg.attach(MIMEText(body, "plain"))
-        server = smtplib.SMTP("smtp.gmail.com", 587, timeout=10)
-        server.starttls()
-        server.login(email_user, email_pass)
-        server.sendmail(email_user, email_user, msg.as_string())
-        server.quit()
-        logger.info(f"[EMAIL] Alerta de lead parcial enviada al Owner para {call_sid}")
+        _send_email_universal(owner_email, subject, text_body=body)
     except Exception as e:
         logger.warning(f"Aviso enviando alerta de lead parcial: {e}")
 
@@ -2040,86 +2102,66 @@ def _execute_save_appointment_pipeline(code: str, name: str, phone: str, email: 
         except Exception as e:
             logger.error(f"Error enviando Telegram: {e}")
 
-        # 2. Notificar por Email (Al Owner y al Cliente)
+        # 2. Notificar por Email (Resend HTTPS en Render / Gmail SMTP en local)
         try:
-            email_user = os.getenv("EMAIL_USER")
-            email_pass = os.getenv("EMAIL_PASS")
-            if email_user and email_pass:
-                server = smtplib.SMTP('smtp.gmail.com', 587, timeout=10)
-                server.starttls()
-                server.login(email_user, email_pass)
-                
-                # A. Email interno al Owner / Técnico con REPORTE DUAL COMPLETO
-                msg_owner = MIMEMultipart()
-                msg_owner['From'] = f"Morales Plumbing Dispatch <{email_user}>"
-                msg_owner['To'] = email_user
-                msg_owner['Subject'] = f"[ALERTA] Nueva Orden de Trabajo - {name} ({code}) - {scheduled_time}"
-                body_owner = (
-                    f"MORALES PLUMBING — FICHA TÉCNICA DE DESPACHO\n"
-                    f"================================================\n\n"
-                    f"Ticket ID: {code}\n"
-                    f"Prioridad: {'EMERGENCIA P0/P1' if is_emergency else 'PROGRAMADA'}\n"
-                    f"Cliente: {name}\n"
-                    f"Teléfono: {phone}\n"
-                    f"Email: {email}\n"
-                    f"Dirección: {address}\n"
-                    f"Ventana Asignada: {scheduled_time}\n"
-                    f"Google Calendar: {cal_link if cal_link else 'N/A'}\n"
-                    f"Origen: {source}\n\n"
-                    f"--- REPORTE DEL CLIENTE ---\n"
-                    f"{diagnosis}\n\n"
-                    f"--- ANÁLISIS TÉCNICO DE INGENIERÍA (SOFIA AI - CPC) ---\n"
-                    f"Diagnóstico CPC: {tech_diag}\n"
-                    f"Materiales y Herramientas Sugeridas: {tech_mat}\n"
-                    f"Seguridad Cal/OSHA: {tech_safety}\n\n"
-                    f"Licencia: CSLB C-36 #1156542 | San Jose, CA\n"
-                    f"Central: (669) 213-4422 | Despacho: (669) 234-2444\n"
-                )
-                msg_owner.attach(MIMEText(body_owner, 'plain'))
-                server.sendmail(email_user, email_user, msg_owner.as_string())
-                logger.info(f"[EMAIL] Ficha completa enviada al Owner: {email_user}")
+            owner_email = os.getenv("EMAIL_USER", "moralesplumbing026@gmail.com")
+            subject_owner = f"[ALERTA] Nueva Orden de Trabajo - {name} ({code}) - {scheduled_time}"
+            body_owner = (
+                f"MORALES PLUMBING — FICHA TÉCNICA DE DESPACHO\n"
+                f"================================================\n\n"
+                f"Ticket ID: {code}\n"
+                f"Prioridad: {'EMERGENCIA P0/P1' if is_emergency else 'PROGRAMADA'}\n"
+                f"Cliente: {name}\n"
+                f"Teléfono: {phone}\n"
+                f"Email: {email}\n"
+                f"Dirección: {address}\n"
+                f"Ventana Asignada: {scheduled_time}\n"
+                f"Google Calendar: {cal_link if cal_link else 'N/A'}\n"
+                f"Origen: {source}\n\n"
+                f"--- REPORTE DEL CLIENTE ---\n"
+                f"{diagnosis}\n\n"
+                f"--- ANÁLISIS TÉCNICO DE INGENIERÍA (SOFIA AI - CPC) ---\n"
+                f"Diagnóstico CPC: {tech_diag}\n"
+                f"Materiales y Herramientas Sugeridas: {tech_mat}\n"
+                f"Seguridad Cal/OSHA: {tech_safety}\n\n"
+                f"Licencia: CSLB C-36 #1156542 | San Jose, CA\n"
+                f"Central: (669) 213-4422 | Despacho: (669) 234-2444\n"
+            )
+            _send_email_universal(owner_email, subject_owner, text_body=body_owner)
 
-                # B. Email HTML al Cliente (Si dejó email)
-                if email and "@" in email:
-                    msg_client = MIMEMultipart()
-                    msg_client['From'] = f"Morales Plumbing <{email_user}>"
-                    msg_client['To'] = email
-                    msg_client['Subject'] = f"Service Request Received - Morales Plumbing ({code})"
-                    
-                    html_client = f"""
-                    <html>
-                    <body style="font-family: 'Inter', sans-serif; background-color: #f4f4f4; margin: 0; padding: 20px;">
-                        <div style="max-width: 600px; margin: 0 auto; background-color: #ffffff; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 10px rgba(0,0,0,0.1);">
-                            <div style="background: linear-gradient(135deg, #0A192F 0%, #112240 100%); text-align: center; padding: 30px 20px; border-bottom: 4px solid #D4AF37;">
-                                <h1 style="color: #D4AF37; margin: 0; font-size: 24px;">MORALES PLUMBING</h1>
-                                <p style="color: #ffffff; margin: 5px 0 0 0; font-size: 13px;">AI-INTEGRATED SERVICES | Lic. C-36 #1156542</p>
-                            </div>
-                            <div style="padding: 30px;">
-                                <p style="color: #333; font-size: 16px;">Hello <strong>{_html.escape(str(name))}</strong>,</p>
-                                <p style="color: #555; font-size: 16px; line-height: 1.6;">Thank you for contacting Morales Plumbing. We have successfully received your service request.</p>
-                                <div style="background-color: #f9f9f9; border-left: 4px solid #D4AF37; padding: 15px; margin: 20px 0;">
-                                    <p style="margin: 5px 0;"><strong>Ticket ID:</strong> {_html.escape(str(code))}</p>
-                                    <p style="margin: 5px 0;"><strong>Service Address:</strong> {_html.escape(str(address))}</p>
-                                    <p style="margin: 5px 0;"><strong>Reported Issue:</strong> {_html.escape(str(diagnosis))}</p>
-                                    <p style="margin: 5px 0;"><strong>Scheduled Window:</strong> {_html.escape(str(scheduled_time))}</p>
-                                    <p style="margin: 5px 0;"><strong>Membership:</strong> Plan Free ($0 Diagnostic Fee)</p>
-                                </div>
-                                <p style="color: #555; font-size: 16px; line-height: 1.6;">Our certified technician will arrive within your scheduled window. You will receive an On-My-Way notification with GPS tracking before arrival.</p>
-                            </div>
-                            <div style="background-color: #0A192F; text-align: center; padding: 20px; color: #ffffff; font-size: 13px;">
-                                <p style="margin: 5px 0; font-weight: bold; color: #D4AF37;">MORALES PLUMBING | Lic. C-36 #1156542</p>
-                                <p style="margin: 5px 0;">(669) 213-4422 | moralesplumbing026@gmail.com</p>
-                                <p style="margin: 5px 0;"><a href="https://www.morales-plumbing.com" style="color: #D4AF37; text-decoration: none;"><strong>www.morales-plumbing.com</strong></a></p>
-                            </div>
+            # B. Email HTML al Cliente (Si dejó email válido distinto al owner, o incluso igual)
+            if email and "@" in str(email):
+                subject_client = f"Service Request Received - Morales Plumbing ({code})"
+                html_client = f"""
+                <html>
+                <body style="font-family: 'Inter', sans-serif; background-color: #f4f4f4; margin: 0; padding: 20px;">
+                    <div style="max-width: 600px; margin: 0 auto; background-color: #ffffff; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 10px rgba(0,0,0,0.1);">
+                        <div style="background: linear-gradient(135deg, #0A192F 0%, #112240 100%); text-align: center; padding: 30px 20px; border-bottom: 4px solid #D4AF37;">
+                            <h1 style="color: #D4AF37; margin: 0; font-size: 24px;">MORALES PLUMBING</h1>
+                            <p style="color: #ffffff; margin: 5px 0 0 0; font-size: 13px;">AI-INTEGRATED SERVICES | Lic. C-36 #1156542</p>
                         </div>
-                    </body>
-                    </html>
-                    """
-                    msg_client.attach(MIMEText(html_client, 'html'))
-                    server.sendmail(email_user, email, msg_client.as_string())
-                    logger.info(f"[EMAIL] HTML Confirmation Email sent to client {email}")
-                
-                server.quit()
+                        <div style="padding: 30px;">
+                            <p style="color: #333; font-size: 16px;">Hello <strong>{_html.escape(str(name))}</strong>,</p>
+                            <p style="color: #555; font-size: 16px; line-height: 1.6;">Thank you for contacting Morales Plumbing. We have successfully received your service request.</p>
+                            <div style="background-color: #f9f9f9; border-left: 4px solid #D4AF37; padding: 15px; margin: 20px 0;">
+                                <p style="margin: 5px 0;"><strong>Ticket ID:</strong> {_html.escape(str(code))}</p>
+                                <p style="margin: 5px 0;"><strong>Service Address:</strong> {_html.escape(str(address))}</p>
+                                <p style="margin: 5px 0;"><strong>Reported Issue:</strong> {_html.escape(str(diagnosis))}</p>
+                                <p style="margin: 5px 0;"><strong>Scheduled Window:</strong> {_html.escape(str(scheduled_time))}</p>
+                                <p style="margin: 5px 0;"><strong>Membership:</strong> Plan Free ($0 Diagnostic Fee)</p>
+                            </div>
+                            <p style="color: #555; font-size: 16px; line-height: 1.6;">Our certified technician will arrive within your scheduled window. You will receive an On-My-Way notification with GPS tracking before arrival.</p>
+                        </div>
+                        <div style="background-color: #0A192F; text-align: center; padding: 20px; color: #ffffff; font-size: 13px;">
+                            <p style="margin: 5px 0; font-weight: bold; color: #D4AF37;">MORALES PLUMBING | Lic. C-36 #1156542</p>
+                            <p style="margin: 5px 0;">(669) 213-4422 | moralesplumbing026@gmail.com</p>
+                            <p style="margin: 5px 0;"><a href="https://www.morales-plumbing.com" style="color: #D4AF37; text-decoration: none;"><strong>www.morales-plumbing.com</strong></a></p>
+                        </div>
+                    </div>
+                </body>
+                </html>
+                """
+                _send_email_universal(email, subject_client, html_body=html_client)
         except Exception as e:
             logger.error(f"Error enviando Email: {e}")
 
