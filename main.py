@@ -75,14 +75,94 @@ def _cleanup_stale_sessions() -> None:
             voice_call_languages.pop(sid, None)
 
 
-# CORS
+# CORS (restringido sin credentials+wildcard)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=[
+        "https://www.morales-plumbing.com",
+        "https://morales-plumbing.com",
+        "https://morales-plumbing-web.web.app",
+        "https://agem2024.github.io",
+        "https://orion-cloud-1.onrender.com",
+    ],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-API-Key"],
 )
+
+# ============ SECURITY HARDENING: RATE LIMIT, HEADERS, ADMIN GUARD & ANTI-LEAK ============
+_RATE_LIMIT_BUCKETS: dict = {}
+
+
+def _get_client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _check_rate_limit(ip: str, bucket: str, max_requests: int = 30, window_seconds: int = 60) -> bool:
+    now = time.time()
+    key = f"{bucket}:{ip}"
+    hits = [ts for ts in _RATE_LIMIT_BUCKETS.get(key, []) if (now - ts) < window_seconds]
+    if len(hits) >= max_requests:
+        _RATE_LIMIT_BUCKETS[key] = hits
+        return False
+    hits.append(now)
+    _RATE_LIMIT_BUCKETS[key] = hits
+    if len(_RATE_LIMIT_BUCKETS) > 1000:
+        _RATE_LIMIT_BUCKETS.clear()
+    return True
+
+
+def _is_authorized_admin(request: Request) -> bool:
+    """Protege endpoints privados (/api/appointments, /api/messages, /api/call-events, grabaciones)."""
+    import hmac
+    expected = (os.getenv("ADMIN_API_KEY") or "").strip()
+    provided = (request.headers.get("x-api-key") or request.query_params.get("key") or "").strip()
+    if expected:
+        return bool(provided) and hmac.compare_digest(provided, expected)
+    # Si ADMIN_API_KEY no esta configurada: solo permitir acceso desde loopback local / testserver
+    host = (request.headers.get("host") or "").lower().split(":")[0]
+    client_ip = _get_client_ip(request)
+    return host in ("localhost", "127.0.0.1", "testserver") and client_ip in ("127.0.0.1", "::1", "testclient", "unknown")
+
+
+def redact_sensitive_output(text: str) -> str:
+    """Firewall determinista de salida: impide fugas de API keys, tokens, credenciales o direccion personal."""
+    if not text:
+        return text
+    out = text
+    secret_patterns = [
+        r'AIza[0-9A-Za-z\-_]{25,}',
+        r'sk_[0-9A-Za-z\-_]{20,}',
+        r'sk-[0-9A-Za-z\-_]{20,}',
+        r'AC[0-9a-fA-F]{32}',
+        r'\b\d{8,12}:[A-Za-z0-9_\-]{30,}\b',
+        r'eyJ[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{20,}',
+        r'(?i)(GEMINI_API_KEY|ELEVENLABS_API_KEY|TWILIO_AUTH_TOKEN|SUPABASE_KEY|TELEGRAM_BOT_TOKEN|EMAIL_PASS)\s*[:=]\s*\S+',
+    ]
+    for pat in secret_patterns:
+        out = re.sub(pat, "[REDACTED]", out)
+    # Verificar que ningun valor literal de secretos cargados en entorno aparezca en la respuesta
+    for env_k in ("GEMINI_API_KEY", "GEMINI_API_KEY_BACKUP", "ELEVENLABS_API_KEY", "TWILIO_AUTH_TOKEN", "SUPABASE_KEY", "TELEGRAM_BOT_TOKEN", "EMAIL_PASS"):
+        val = (os.getenv(env_k) or "").strip()
+        if len(val) >= 12 and val in out:
+            out = out.replace(val, "[REDACTED]")
+    # Proteccion de privacidad: nunca exponer direccion residencial privada
+    out = re.sub(r'(?i)5553\s+walnut\s+blossom[^\n,]*', 'San Jose, CA', out)
+    return out
+
+
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    resp = await call_next(request)
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    if request.url.path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 # Variables de Entorno
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -545,7 +625,8 @@ def call_llm_hybrid(user_prompt: str, system_prompt: str = _SOFIA_SYSTEM_PROMPT,
                                     if "{" in cleaned and "}" in cleaned:
                                         cleaned = cleaned[cleaned.find("{"):cleaned.rfind("}")+1]
                                     _j.loads(cleaned)
-                                return text_out
+                                    return text_out
+                                return redact_sensitive_output(text_out)
                         except Exception as model_err:
                             logger.warning(f"Aviso Gemini {g_model} clave {idx + 1}: {model_err}")
                 except Exception as key_err:
@@ -574,10 +655,10 @@ def sofia_chat(text: str, lang: str = "auto") -> str:
 # ============ MEMORIA DE CONVERSACIÓN POR CANAL DE TEXTO ============
 text_sessions: dict = {}  # {user_id: [{"role": ..., "content": ...}]}
 
-def sofia_text_chat(text: str, user_id: str, lang: str = "auto") -> str:
+def sofia_text_chat(text: str, user_id: str, lang: str = "auto", caller_phone: str = "") -> str:
     """
     Sofia Lin con memoria de conversación y agendamiento según el Manual Maestro.
-    Recopila datos completos, extrae con IA híbrida, agenda en Supabase y genera
+    Recopila datos completos, extrae con IA híbrida, agenda en Supabase/SQLite y genera
     la confirmación oficial estructurada con código MP-XXXX en el idioma del cliente.
     """
     import json as _json
@@ -591,7 +672,16 @@ def sofia_text_chat(text: str, user_id: str, lang: str = "auto") -> str:
     actual_lang = detected_lang if (not lang or lang in ("auto", "en") and detected_lang != "en") else lang
 
     # Determinar canal para registro persistente de mensajes
-    channel_name = "phone" if user_id.startswith("phone_") else ("telegram" if user_id.startswith("tg_") else ("web" if user_id.startswith("web_") else "text"))
+    if user_id.startswith("phone_"):
+        channel_name = "phone_call"
+    elif user_id.startswith("tg_"):
+        channel_name = "telegram"
+    elif user_id.startswith("web_"):
+        channel_name = "website"
+    elif user_id.startswith("wa_"):
+        channel_name = "whatsapp"
+    else:
+        channel_name = "text"
 
     # Iniciar historial si no existe
     if user_id not in text_sessions:
@@ -600,42 +690,52 @@ def sofia_text_chat(text: str, user_id: str, lang: str = "auto") -> str:
     text_sessions[user_id].append({"role": "user", "content": text})
     store_log_message(user_id, channel_name, "user", actual_lang, text)
 
-    # --- Intentar extraer datos de cita del historial completo solo cuando hay datos suficientes ---
+    # --- Intentar extraer datos de cita del historial completo cuando haya datos esenciales ---
     history_text = "\n".join(
         f"{m['role']}: {m['content']}"
         for m in text_sessions[user_id]
         if m["role"] != "system"
     )
+    if caller_phone and caller_phone != "unknown_caller":
+        history_with_caller = f"[Caller ID verified from phone line: {caller_phone}]\n{history_text}"
+    else:
+        history_with_caller = history_text
+
     user_msgs = [m for m in text_sessions[user_id] if m["role"] == "user"]
     has_address_signal = any(
         k in history_text.lower() for k in [
             "calle", "street", "ave", "avenue", "rd", "road", "dr", "drive",
-            "blvd", "lane", "ct", "court", "way", "san jose", "santa clara", "sunnyvale",
-            "mountain view", "milpitas", "campbell", "los gatos", "morgan hill", "gilroy"
+            "blvd", "lane", "ct", "court", "way", "el camino", "san jose", "santa clara",
+            "sunnyvale", "cupertino", "mountain view", "milpitas", "campbell", "los gatos",
+            "morgan hill", "gilroy", "palo alto", "saratoga"
         ]
     )
-    has_contact_signal = ("@" in history_text) or bool(re.search(r'\b\d{3}[\s\-\.]?\d{3}[\s\-\.]?\d{4}\b', history_text))
-    should_try_extract = (len(user_msgs) >= 3 and has_address_signal and has_contact_signal) or (len(user_msgs) >= 5 and has_address_signal)
+    has_contact_signal = (
+        bool(caller_phone and caller_phone != "unknown_caller")
+        or ("@" in history_text)
+        or bool(re.search(r'\b\d{3}[\s\-\.]?\d{3}[\s\-\.]?\d{4}\b', history_text))
+    )
+    should_try_extract = (len(user_msgs) >= 2 and has_address_signal and has_contact_signal) or (len(user_msgs) >= 4 and has_address_signal)
 
     if should_try_extract:
-        extract_prompt = f"""Analiza esta conversación de Morales Plumbing y extrae los datos completos de la cita de servicio según el protocolo operativo.
+        extract_prompt = f"""Analiza esta conversación de Morales Plumbing y extrae los datos de la cita de servicio.
 Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
 {{
-  "name": "nombre y apellido del cliente o null",
-  "phone": "teléfono de contacto o null",
-  "email": "correo electrónico del cliente o null",
-  "address": "dirección completa del servicio con ciudad o null",
+  "name": "nombre del cliente o null",
+  "phone": "teléfono de contacto del cliente (puede usarse el Caller ID verificado si el cliente llamó por teléfono) o null",
+  "email": "correo electrónico del cliente o null (OPCIONAL para agendar por teléfono)",
+  "address": "dirección completa o ciudad del servicio o null",
   "owner_status": "dueño / propietario (homeowner) o arrendatario / inquilino (renter) o null",
-  "present_person": "nombre o relación de la persona adulta que estará presente en la propiedad o null",
-  "access_notes": "situaciones de acceso y seguridad (perros/mascotas, rejas, códigos de portón, etc.) o 'Sin restricciones reportadas'",
-  "diagnosis": "descripción del problema de plomería reportado por el cliente con sus propias palabras o null",
-  "time_window": "ventana horaria preferida o acordada (8-10 AM, 10-12 PM, 12-2 PM, 2-4 PM, 4-6 PM, Hoy ASAP) o null",
+  "present_person": "nombre o relación de la persona adulta que recibirá al técnico o null",
+  "access_notes": "mascotas/perros, rejas, códigos de portón o 'Sin restricciones reportadas'",
+  "diagnosis": "descripción del problema de plomería reportado por el cliente o null",
+  "time_window": "ventana horaria preferida (8-10 AM, 10-12 PM, 12-2 PM, 2-4 PM, 4-6 PM, Hoy ASAP) o null",
   "is_emergency": true si es fuga grave/emergencia activa sino false,
-  "is_complete": true SOLO si el cliente ya proporcionó o abordó: name, phone, email, address, diagnosis, owner_status, present_person, access_notes y time_window, de lo contrario false
+  "is_complete": true si el cliente ya proporcionó los 5 CAMPOS ESENCIALES: name, phone (o Caller ID disponible), address, diagnosis y time_window (o emergencia ASAP). NO bloquees is_complete por falta de email o mascotas si el cliente ya dio los 5 campos esenciales.
 }}
 
 Historial de Conversación:
-{history_text}
+{history_with_caller}
 
 JSON:"""
 
@@ -651,25 +751,17 @@ JSON:"""
 
         if appt.get("is_complete"):
             name = appt.get("name") or "Customer"
-            phone = appt.get("phone") or "Not provided"
-            email = appt.get("email") or "Not provided"
+            phone = appt.get("phone") or caller_phone or "Not provided"
+            email = appt.get("email") or "No provisto"
             address = appt.get("address") or "Not provided"
-            owner_status = appt.get("owner_status") or "Propietario / Dueño"
+            owner_status = appt.get("owner_status") or "Por confirmar en sitio"
             present_person = appt.get("present_person") or name
             access_notes = appt.get("access_notes") or "Sin restricciones reportadas"
             diagnosis = appt.get("diagnosis") or "On-Site Evaluation & Inspection"
-            time_window = appt.get("time_window") or "To be coordinated within standard window"
+            time_window = appt.get("time_window") or ("ASAP" if appt.get("is_emergency") else "To be coordinated within standard window")
             is_emergency = appt.get("is_emergency", False)
 
-            # Verificación automática de tipo de propiedad con APIs públicas
-            try:
-                from services.public_apis import detect_property_type
-                prop_info = detect_property_type(address)
-                property_type = prop_info.get("property_type", "Casa Unifamiliar (Single Family Home)")
-            except Exception as prop_err:
-                logger.warning(f"Aviso detect_property_type: {prop_err}")
-                property_type = "Casa Unifamiliar (Single Family Home)"
-
+            property_type = "Casa Unifamiliar (Single Family Home)"
             code = save_appointment(
                 name=name,
                 phone=phone,
@@ -680,11 +772,12 @@ JSON:"""
                 materials="On-site technical evaluation",
                 is_emergency=is_emergency,
                 scheduled_time=time_window,
-                source="telegram" if "tg_" in user_id else "whatsapp",
+                source=channel_name,
                 property_type=property_type,
                 present_person=present_person,
                 access_notes=access_notes,
-                owner_status=owner_status
+                owner_status=owner_status,
+                async_notifications=(channel_name == "phone_call")
             )
             # Limpiar sesión para evitar doble guardado
             del text_sessions[user_id]
@@ -1014,12 +1107,14 @@ async def get_logo():
 # ============ TTS API FOR WEB & TELEPHONY ============
 @app.post("/api/tts")
 async def api_tts(request: Request):
-    """TTS endpoint for web chatbot - works on all devices"""
+    """TTS endpoint for web chatbot - works on all devices (rate limited)"""
     from fastapi.responses import Response
     try:
+        if not _check_rate_limit(_get_client_ip(request), "tts_post", max_requests=20, window_seconds=60):
+            return Response(content=b"", status_code=429, media_type="audio/mpeg")
         data = await request.json()
-        raw_text = data.get("text", "")
-        lang = data.get("lang", "en")
+        raw_text = str(data.get("text", ""))[:600]
+        lang = str(data.get("lang", "en"))[:5]
         
         text = sanitize_text_for_speech(raw_text, lang)
         if not text:
@@ -1044,10 +1139,12 @@ _TTS_CACHE = {}
 
 @app.get("/voice/tts")
 @app.get("/api/tts")
-async def api_tts_get(text: str = "", lang: str = "en"):
+async def api_tts_get(request: Request, text: str = "", lang: str = "en"):
     """GET endpoint para reproduccion directa de audio sintetizado con cache inteligente"""
     from fastapi.responses import Response
-    clean_text = sanitize_text_for_speech(text, lang)
+    if not _check_rate_limit(_get_client_ip(request), "tts_get", max_requests=40, window_seconds=60):
+        return Response(content=b"", status_code=429, media_type="audio/mpeg")
+    clean_text = sanitize_text_for_speech(str(text)[:600], str(lang)[:5])
     if not clean_text:
         return Response(content=b"", media_type="audio/mpeg")
     
@@ -1100,12 +1197,15 @@ async def preload_voice_assets():
 # ============ WEB CHAT API ============
 @app.post("/api/chat")
 async def web_chat(request: Request):
-    """Endpoint para el chatbot web XONA"""
+    """Endpoint para el chatbot web XONA (con rate limit y limite de longitud)"""
+    from fastapi.responses import JSONResponse
     lang = "auto"
     try:
+        if not _check_rate_limit(_get_client_ip(request), "web_chat", max_requests=25, window_seconds=60):
+            return JSONResponse({"response": "Too many requests. Please wait a moment.", "error": True}, status_code=429)
         data = await request.json()
-        message = data.get("message", "")
-        lang = data.get("lang", "auto") or "auto"
+        message = str(data.get("message", "")).strip()[:1500]
+        lang = str(data.get("lang", "auto") or "auto")[:5]
         
         if not message:
             error_msg = "Por favor envia un mensaje." if lang == "es" else "Please send a message."
@@ -1123,29 +1223,32 @@ async def web_chat(request: Request):
 
 @app.post("/api/web-appointment")
 async def api_web_appointment(request: Request):
-    """Endpoint para recibir citas directamente desde los formularios web"""
+    """Endpoint para recibir citas directamente desde los formularios web (con rate limit)"""
+    from fastapi.responses import JSONResponse
     try:
+        if not _check_rate_limit(_get_client_ip(request), "web_appt", max_requests=10, window_seconds=60):
+            return JSONResponse({"success": False, "error": "Too many requests"}, status_code=429)
         data = await request.json()
-        name = data.get("name", "Web Client")
-        phone = data.get("phone", "N/A")
-        email = data.get("email", "")
-        address = data.get("address", "N/A")
-        diagnosis = data.get("diagnosis", "Solicitado via formulario web")
+        name = str(data.get("name", "Web Client")).strip()[:120]
+        phone = str(data.get("phone", "N/A")).strip()[:40]
+        email = str(data.get("email", "")).strip()[:120]
+        address = str(data.get("address", "N/A")).strip()[:240]
+        diagnosis = str(data.get("diagnosis", "Solicitado via formulario web")).strip()[:600]
         materials = "Por evaluar en sitio"
-        is_emergency = data.get("is_emergency", False)
-        scheduled_time = data.get("scheduled_time", "ASAP" if is_emergency else "Por coordinar")
+        is_emergency = bool(data.get("is_emergency", False))
+        scheduled_time = str(data.get("scheduled_time", "ASAP" if is_emergency else "Por coordinar")).strip()[:80]
         
-        # Guarda la cita en Supabase + Email a Cliente y Owner + Telegram
+        # Guarda la cita en SQLite/Supabase + Email a Cliente y Owner + Calendar
         code = save_appointment(
             name=name, phone=phone, email=email, address=address, status="Cliente Web", 
             diagnosis=diagnosis, materials=materials, is_emergency=is_emergency, 
-            scheduled_time=scheduled_time, source="website"
+            scheduled_time=scheduled_time, source="website", async_notifications=True
         )
         
         return {"success": True, "code": code, "message": "Appointment received and saved"}
     except Exception as e:
         logger.error(f"Error processing web appointment: {e}")
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": "Error processing appointment request"}
 
 @app.api_route("/telegram/webhook", methods=["GET", "POST"])
 @app.api_route("/webhook/{token:path}", methods=["GET", "POST"])
@@ -1666,10 +1769,104 @@ def create_google_calendar_event(name: str, phone: str, address: str, diagnosis:
         logger.error(f"Error insertando evento en Google Calendar: {e}")
         return None
 
-def save_appointment(name: str, phone: str, email: str, address: str, status: str, diagnosis: str, materials: str, is_emergency: bool, scheduled_time: str, source: str = "phone", property_type: str = "Casa Unifamiliar", present_person: str = "Titular", access_notes: str = "Sin restricciones reportadas", owner_status: str = "Dueño") -> str:
-    """Guarda cita en base de datos y envía reporte dual al técnico/owner (versión cliente + análisis técnico Sofia AI)"""
-    import json
+def _send_partial_lead_email(call_sid: str, from_number: str, lang: str, summary_text: str):
+    """Envia alerta por correo al owner cuando una llamada real reporta un problema pero cuelga sin agendar."""
+    try:
+        import smtplib
+        from email.mime.text import MIMEText
+        from email.mime.multipart import MIMEMultipart
+        email_user = os.getenv("EMAIL_USER")
+        email_pass = os.getenv("EMAIL_PASS")
+        if not (email_user and email_pass):
+            return
+        msg = MIMEMultipart()
+        msg["From"] = f"Morales Plumbing Dispatch <{email_user}>"
+        msg["To"] = email_user
+        msg["Subject"] = f"[LEAD PARCIAL] Llamada sin cita completada - {from_number} ({call_sid[-6:]})"
+        body = (
+            f"MORALES PLUMBING - ALERTA DE LEAD PARCIAL (DEVOLVER LLAMADA)\n"
+            f"============================================================\n\n"
+            f"Call SID: {call_sid}\n"
+            f"Telefono llamante (Caller ID): {from_number}\n"
+            f"Idioma detectado: {lang}\n\n"
+            f"--- EXTRACTO DE CONVERSACION ---\n"
+            f"{summary_text[:1500]}\n\n"
+            f"Licencia: CSLB C-36 #1156542 | Central: (669) 213-4422 | Despacho: (669) 234-2444\n"
+        )
+        msg.attach(MIMEText(body, "plain"))
+        server = smtplib.SMTP("smtp.gmail.com", 587, timeout=10)
+        server.starttls()
+        server.login(email_user, email_pass)
+        server.sendmail(email_user, email_user, msg.as_string())
+        server.quit()
+        logger.info(f"[EMAIL] Alerta de lead parcial enviada al Owner para {call_sid}")
+    except Exception as e:
+        logger.warning(f"Aviso enviando alerta de lead parcial: {e}")
+
+
+def save_appointment(name: str, phone: str, email: str, address: str, status: str, diagnosis: str, materials: str, is_emergency: bool, scheduled_time: str, source: str = "phone_call", property_type: str = "Casa Unifamiliar", present_person: str = "Titular", access_notes: str = "Sin restricciones reportadas", owner_status: str = "Dueño", async_notifications: bool = False) -> str:
+    """Guarda cita de inmediato en SQLite local y despacha analisis CPC, Calendar, Supabase, Email y SMS."""
     import random
+    import threading
+    from datetime import datetime as _dt
+
+    code = f"MP-{random.randint(1000, 9999)}"
+    base_appointment = {
+        "code": code,
+        "name": name,
+        "phone": phone,
+        "email": email,
+        "address": address,
+        "status": status,
+        "owner_status": owner_status,
+        "property_type": property_type,
+        "present_person": present_person,
+        "access_notes": access_notes,
+        "customer_issue": diagnosis,
+        "technical_diagnosis": f"Evaluación técnica en sitio: {diagnosis}",
+        "materials": materials,
+        "safety_considerations": "Aplicar protocolos estándar de seguridad Cal/OSHA",
+        "is_emergency": is_emergency,
+        "scheduled_time": scheduled_time,
+        "google_calendar_link": "",
+        "source": source,
+        "created_at": _dt.now().isoformat(),
+        "confirmed": False
+    }
+    # Persistencia inmediata (<20ms) para cero perdida de citas aunque falle red o Twilio tenga timeout
+    store_save_appointment(base_appointment)
+
+    def _run_external_pipeline():
+        _execute_save_appointment_pipeline(
+            code=code,
+            name=name,
+            phone=phone,
+            email=email,
+            address=address,
+            status=status,
+            diagnosis=diagnosis,
+            materials=materials,
+            is_emergency=is_emergency,
+            scheduled_time=scheduled_time,
+            source=source,
+            property_type=property_type,
+            present_person=present_person,
+            access_notes=access_notes,
+            owner_status=owner_status,
+        )
+
+    if async_notifications:
+        threading.Thread(target=_run_external_pipeline, daemon=True).start()
+        return code
+
+    _run_external_pipeline()
+    return code
+
+
+def _execute_save_appointment_pipeline(code: str, name: str, phone: str, email: str, address: str, status: str, diagnosis: str, materials: str, is_emergency: bool, scheduled_time: str, source: str = "phone_call", property_type: str = "Casa Unifamiliar", present_person: str = "Titular", access_notes: str = "Sin restricciones reportadas", owner_status: str = "Dueño") -> str:
+    """Ejecuta el pipeline externo de notificaciones (Calendar, analisis CPC, Supabase, Telegram, Email, SMS)."""
+    import json
+    import html as _html
     from datetime import datetime
     import requests
     import smtplib
@@ -1677,7 +1874,14 @@ def save_appointment(name: str, phone: str, email: str, address: str, status: st
     from email.mime.multipart import MIMEMultipart
     
     try:
-        code = f"MP-{random.randint(1000, 9999)}"
+        # Enriquecer tipo de propiedad sin bloquear llamada
+        try:
+            from services.public_apis import detect_property_type
+            prop_info = detect_property_type(address)
+            if prop_info and prop_info.get("property_type"):
+                property_type = prop_info.get("property_type")
+        except Exception as prop_err:
+            logger.warning(f"Aviso detect_property_type: {prop_err}")
         
         # Registrar evento en Google Calendar oficial
         cal_link = create_google_calendar_event(
@@ -1745,9 +1949,6 @@ def save_appointment(name: str, phone: str, email: str, address: str, status: st
                     logger.warning(f"Aviso Supabase HTTP {sb_res.status_code}: {sb_res.text}")
             except Exception as sb_e:
                 logger.error(f"Error guardando en Supabase (activando fallback local): {sb_e}")
-
-        # Guardar siempre en SQLite local duradero (garantiza cero perdida de citas)
-        store_save_appointment(appointment)
 
         # Si Supabase no está configurado o falló la conexión, mantener tambien archivo legacy JSON
         if not saved_in_supabase:
@@ -1888,13 +2089,13 @@ def save_appointment(name: str, phone: str, email: str, address: str, status: st
                                 <p style="color: #ffffff; margin: 5px 0 0 0; font-size: 13px;">AI-INTEGRATED SERVICES | Lic. C-36 #1156542</p>
                             </div>
                             <div style="padding: 30px;">
-                                <p style="color: #333; font-size: 16px;">Hello <strong>{name}</strong>,</p>
+                                <p style="color: #333; font-size: 16px;">Hello <strong>{_html.escape(str(name))}</strong>,</p>
                                 <p style="color: #555; font-size: 16px; line-height: 1.6;">Thank you for contacting Morales Plumbing. We have successfully received your service request.</p>
                                 <div style="background-color: #f9f9f9; border-left: 4px solid #D4AF37; padding: 15px; margin: 20px 0;">
-                                    <p style="margin: 5px 0;"><strong>Ticket ID:</strong> {code}</p>
-                                    <p style="margin: 5px 0;"><strong>Service Address:</strong> {address}</p>
-                                    <p style="margin: 5px 0;"><strong>Reported Issue:</strong> {diagnosis}</p>
-                                    <p style="margin: 5px 0;"><strong>Scheduled Window:</strong> {scheduled_time}</p>
+                                    <p style="margin: 5px 0;"><strong>Ticket ID:</strong> {_html.escape(str(code))}</p>
+                                    <p style="margin: 5px 0;"><strong>Service Address:</strong> {_html.escape(str(address))}</p>
+                                    <p style="margin: 5px 0;"><strong>Reported Issue:</strong> {_html.escape(str(diagnosis))}</p>
+                                    <p style="margin: 5px 0;"><strong>Scheduled Window:</strong> {_html.escape(str(scheduled_time))}</p>
                                     <p style="margin: 5px 0;"><strong>Membership:</strong> Plan Free ($0 Diagnostic Fee)</p>
                                 </div>
                                 <p style="color: #555; font-size: 16px; line-height: 1.6;">Our certified technician will arrive within your scheduled window. You will receive an On-My-Way notification with GPS tracking before arrival.</p>
@@ -2040,9 +2241,12 @@ def ask_voice_ai(user_input: str, call_sid: str, lang: str = "en") -> str:
         logger.error(f"Voice AI error: {e}")
         return "Sorry, technical issue." if lang == "en" else "Perdone, problema tecnico."
 
-# API endpoint para ver citas reales (Supabase si disponible, o SQLite + JSON local)
+# API endpoint protegido para ver citas reales (Supabase si disponible, o SQLite + JSON local)
 @app.get("/api/appointments")
-def get_appointments(limit: int = 50):
+def get_appointments(request: Request, limit: int = 50):
+    from fastapi.responses import JSONResponse
+    if not _is_authorized_admin(request):
+        return JSONResponse({"error": "Forbidden"}, status_code=403)
     source = "local_sqlite"
     if SUPABASE_URL and SUPABASE_KEY:
         try:
@@ -2057,12 +2261,18 @@ def get_appointments(limit: int = 50):
     return {"source": source, "count": len(appts), "appointments": appts}
 
 @app.get("/api/messages")
-def get_saved_messages(session_id: str = None, limit: int = 50):
+def get_saved_messages(request: Request, session_id: str = None, limit: int = 50):
+    from fastapi.responses import JSONResponse
+    if not _is_authorized_admin(request):
+        return JSONResponse({"error": "Forbidden"}, status_code=403)
     msgs = store_get_messages(session_id=session_id, limit=limit)
     return {"count": len(msgs), "messages": msgs}
 
 @app.get("/api/call-events")
-def get_call_events(limit: int = 50):
+def get_call_events(request: Request, limit: int = 50):
+    from fastapi.responses import JSONResponse
+    if not _is_authorized_admin(request):
+        return JSONResponse({"error": "Forbidden"}, status_code=403)
     events = store_get_call_events(limit=limit)
     return {"count": len(events), "events": events}
 
@@ -2218,10 +2428,14 @@ async def voice_recording_status(request: Request):
     return {"status": "ok", "recording_sid": rec_sid}
 
 @app.get("/voice/recording/{recording_sid}.mp3")
-async def get_recording_audio(recording_sid: str):
-    """Proxy seguro de streaming de grabaciones de Twilio sin requerir login en navegador"""
+async def get_recording_audio(recording_sid: str, request: Request):
+    """Proxy seguro de streaming de grabaciones de Twilio (protegido contra acceso externo y SSRF)"""
     from fastapi.responses import Response
     import requests
+    if not _is_authorized_admin(request):
+        return Response(content="Forbidden", status_code=403)
+    if not re.fullmatch(r"RE[0-9a-fA-F]{32}", recording_sid or ""):
+        return Response(content="Invalid Recording SID", status_code=400)
     tw_sid = os.getenv("TWILIO_ACCOUNT_SID")
     tw_token = os.getenv("TWILIO_AUTH_TOKEN")
     if not tw_sid or not tw_token:
@@ -2235,18 +2449,20 @@ async def get_recording_audio(recording_sid: str):
                 "Content-Type": "audio/mpeg",
                 "Content-Length": str(len(r.content)),
                 "Accept-Ranges": "bytes",
-                "Cache-Control": "public, max-age=86400"
+                "Cache-Control": "private, max-age=3600"
             }
             return Response(content=r.content, media_type="audio/mpeg", headers=headers)
         return Response(content=f"Error obteniendo grabacion: {r.status_code}", status_code=r.status_code)
     except Exception as e:
         logger.error(f"Error en proxy de grabacion: {e}")
-        return Response(content=f"Error de conexion: {e}", status_code=500)
+        return Response(content="Error de conexion", status_code=500)
 
 @app.get("/voice/recordings/latest")
 async def get_latest_recordings_player(request: Request):
-    """Reproductor web directo de grabaciones telefónicas de Morales Plumbing"""
-    from fastapi.responses import HTMLResponse
+    """Reproductor web directo de grabaciones telefónicas de Morales Plumbing (acceso autorizado)"""
+    from fastapi.responses import HTMLResponse, Response
+    if not _is_authorized_admin(request):
+        return Response(content="Forbidden", status_code=403)
     tw_sid = os.getenv("TWILIO_ACCOUNT_SID")
     tw_token = os.getenv("TWILIO_AUTH_TOKEN")
     base_url = _get_base_url(request)
@@ -2446,6 +2662,19 @@ async def voice_process_turn(request: Request):
             response.redirect(f"{base_url}/voice/process-turn?retry=2")
             return Response(content=str(response), media_type="application/xml")
         else:
+            # Si el cliente hablo previamente pero colgo/callo sin completar la cita, enviar alerta de lead parcial al owner
+            sess_key = f"phone_{call_sid}"
+            prev_msgs = [m for m in text_sessions.get(sess_key, []) if m.get("role") == "user"]
+            if prev_msgs:
+                summary_txt = "\n".join(f"Caller: {m.get('content','')}" for m in prev_msgs)
+                store_log_call_event(call_sid, from_number, "partial_lead_hangup", current_lang, summary_txt[:500])
+                import threading
+                threading.Thread(
+                    target=_send_partial_lead_email,
+                    args=(call_sid, from_number, current_lang, summary_txt),
+                    daemon=True,
+                ).start()
+                text_sessions.pop(sess_key, None)
             goodbye_text = GOODBYE_PROMPTS.get(current_lang, GOODBYE_PROMPTS["en"])
             response.play(f"{base_url}/voice/tts?text={urllib.parse.quote(goodbye_text)}&lang={current_lang}")
             response.hangup()
@@ -2553,9 +2782,9 @@ async def voice_process_turn(request: Request):
         response.append(dial)
         return Response(content=str(response), media_type="application/xml")
 
-    # 4. Procesar respuesta conversacional con Sofia Lin en el idioma detectado
+    # 4. Procesar respuesta conversacional con Sofia Lin en el idioma detectado (con Caller ID de Twilio)
     store_log_call_event(call_sid, from_number, "turn", lang, speech_result)
-    bot_reply = sofia_text_chat(speech_result, user_id=user_session_id, lang=lang)
+    bot_reply = sofia_text_chat(speech_result, user_id=user_session_id, lang=lang, caller_phone=from_number)
 
     # 5. Adaptacion a cadencia hablada natural para llamadas telefonicas
     import re

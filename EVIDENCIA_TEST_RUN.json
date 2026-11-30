@@ -191,7 +191,7 @@
       "input": {
         "token": "8851834588:..."
       },
-      "raw_response": "{'url': 'https://orion-cloud-1.onrender.com/webhook/8851834588:AAGBVYYM0pK5EtNgdb-CIWmvKZIOvawi_Lk', 'has_custom_certificate': False, 'pending_update_count': 0, 'max_connections': 40, 'ip_address': '216.24.57.15'}",
+      "raw_response": "{'url': 'https://orion-cloud-1.onrender.com/webhook/<REDACTED_TOKEN>', 'has_custom_certificate': False, 'pending_update_count': 0, 'max_connections': 40, 'ip_address': '216.24.57.15'}",
       "latency_ms": 699.28,
       "result": "PASSED",
       "errors": "",
