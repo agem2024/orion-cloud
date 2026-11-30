@@ -605,10 +605,9 @@ def call_llm_hybrid(user_prompt: str, system_prompt: str = _SOFIA_SYSTEM_PROMPT,
                 try:
                     g_client = genai.Client(api_key=g_key.strip())
                     for g_model in (
+                        "gemini-3.5-flash-lite",
+                        "gemini-3.8-flash",
                         "gemini-flash-lite-latest",
-                        "gemini-2.5-flash-lite",
-                        "gemini-2.5-flash",
-                        "gemini-2.0-flash",
                         "gemini-flash-latest",
                     ):
                         try:
@@ -1090,7 +1089,7 @@ async def get_tts_audio(text: str, lang: str = "en") -> bytes:
     logger.error("[TTS] Todos los motores TTS binarios fallaron.")
     return None
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 def health():
     return {"status": "ok", "system": "Morales Plumbing CLOUD v4 - Full Commands (Synced with orion-clean)"}
 
@@ -1706,11 +1705,12 @@ Devuelve ÚNICAMENTE un JSON con:
         }
 
 def create_google_calendar_event(name: str, phone: str, address: str, diagnosis: str, scheduled_time: str, code: str, is_emergency: bool = False):
-    """Inserta la cita agendada en Google Calendar oficial de Morales Plumbing"""
+    """Inserta la cita agendada en Google Calendar oficial de Morales Plumbing (soporta archivo o env var)"""
     creds_file = os.getenv('GOOGLE_APPLICATION_CREDENTIALS', 'serviceAccountKey.json')
+    creds_env_json = os.getenv('serviceAccountKey.json') or os.getenv('GOOGLE_SERVICE_ACCOUNT_JSON')
     calendar_id = os.getenv('GOOGLE_CALENDAR_ID', 'moralesplumbing026@gmail.com')
     
-    if not os.path.exists(creds_file) or not calendar_id:
+    if (not os.path.exists(creds_file) and not creds_env_json) or not calendar_id:
         logger.warning("Google Calendar credentials no disponibles.")
         return None
 
@@ -1718,10 +1718,16 @@ def create_google_calendar_event(name: str, phone: str, address: str, diagnosis:
         from google.oauth2 import service_account
         from googleapiclient.discovery import build
         import datetime
+        import json as _cal_json
 
-        creds = service_account.Credentials.from_service_account_file(
-            creds_file, scopes=['https://www.googleapis.com/auth/calendar']
-        )
+        if os.path.exists(creds_file):
+            creds = service_account.Credentials.from_service_account_file(
+                creds_file, scopes=['https://www.googleapis.com/auth/calendar']
+            )
+        else:
+            creds = service_account.Credentials.from_service_account_info(
+                _cal_json.loads(creds_env_json), scopes=['https://www.googleapis.com/auth/calendar']
+            )
         service = build('calendar', 'v3', credentials=creds)
 
         # Determinar horario aproximado en UTC

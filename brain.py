@@ -229,10 +229,9 @@ class OrionBrain:
             full_prompt = f"{system_prompt}\n\nUSER MESSAGE: {user_text}"
             for g_client in g_clients:
                 for g_model in (
+                    "gemini-3.5-flash-lite",
+                    "gemini-3.8-flash",
                     "gemini-flash-lite-latest",
-                    "gemini-2.5-flash-lite",
-                    "gemini-2.5-flash",
-                    "gemini-2.0-flash",
                     "gemini-flash-latest",
                 ):
                     try:
