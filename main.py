@@ -2396,21 +2396,23 @@ def _execute_save_appointment_pipeline(code: str, name: str, phone: str, email: 
                 from twilio.rest import Client as TwilioClient
                 tw_cli = TwilioClient(tw_sid, tw_token)
                 
-                # Formatear teléfono del cliente
+                # Formatear teléfono del cliente y normalizar numero Twilio
                 p_clean = re.sub(r"\D", "", str(phone))
                 if len(p_clean) == 10:
                     p_clean = f"+1{p_clean}"
                 elif len(p_clean) == 11 and p_clean.startswith("1"):
                     p_clean = f"+{p_clean}"
-                
-                if p_clean.startswith("+1") and len(p_clean) == 12 and p_clean != tw_num:
+                tw_digits = re.sub(r"\D", "", str(tw_num))
+                tw_num_clean = f"+1{tw_digits}" if len(tw_digits) == 10 else (f"+{tw_digits}" if len(tw_digits) == 11 and tw_digits.startswith("1") else str(tw_num).strip())
+
+                if p_clean.startswith("+1") and len(p_clean) == 12 and p_clean != tw_num_clean:
                     sms_text = f"Morales Plumbing: Recibimos su solicitud (Ticket {code}). Un técnico certificado (Lic. C-36 #1156542) coordinará su visita. Central: (669) 213-4422."
                     try:
-                        tw_cli.messages.create(body=sms_text, from_=tw_num, to=p_clean)
+                        tw_cli.messages.create(body=sms_text, from_=tw_num_clean, to=p_clean)
                         logger.info(f"[NOTIFICACION] SMS de confirmación enviado exitosamente al cliente {p_clean}")
                     except Exception as s_err:
                         logger.warning(f"Aviso SMS cliente: {s_err}")
-                elif p_clean == tw_num:
+                elif p_clean == tw_num_clean:
                     logger.info("[NOTIFICACION] SMS omitido: telefono destino coincide con TWILIO_PHONE_NUMBER (evita Error 21266).")
         except Exception as tw_all_err:
             logger.warning(f"Aviso Twilio SMS general: {tw_all_err}")
@@ -3117,11 +3119,16 @@ async def voice_process_turn(request: Request):
         transfer_text = TRANSFER_PROMPTS.get(lang, TRANSFER_PROMPTS["en"])
         import urllib.parse
         response.play(f"{base_url}/voice/tts?text={urllib.parse.quote(transfer_text)}&lang={lang}")
-        dial = Dial(
-            timeout=20,
-            action=f"{base_url}/voice/transfer-status?lang={lang}&from_num={urllib.parse.quote(from_number)}",
-            method="POST",
-        )
+        dial_kwargs = {
+            "timeout": 20,
+            "action": f"{base_url}/voice/transfer-status?lang={lang}&from_num={urllib.parse.quote(from_number)}",
+            "method": "POST",
+        }
+        from_digits = re.sub(r"\D", "", str(from_number))[-10:]
+        disp_digits = re.sub(r"\D", "", str(HUMAN_DISPATCH_NUMBER))[-10:]
+        if from_digits and disp_digits and from_digits == disp_digits:
+            dial_kwargs["caller_id"] = (os.getenv("TWILIO_PHONE_NUMBER") or "+16692134422").strip()
+        dial = Dial(**dial_kwargs)
         dial.number(HUMAN_DISPATCH_NUMBER)
         response.append(dial)
         return Response(content=str(response), media_type="application/xml")
