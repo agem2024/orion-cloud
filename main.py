@@ -1096,16 +1096,12 @@ JSON:"""
         return fallback_reply
 
 
-# ============ URLS ACTUALIZADAS (Clonadas de orion-clean) ============
+# ============ URLS ACTIVAS (MORALES PLUMBING) ============
 MANUAL_URL = 'https://orion-cloud-1.onrender.com/manual'
-PRICEBOOK_URL = 'https://agem2024.github.io/SEGURITI-USC/pricebook-index.html'
-MORALES_PLUMBING_BOTS_URL = 'https://agem2024.github.io/Morales_Plumbing/'
-CV_URL = 'https://agem2024.github.io/SEGURITI-USC/cv_pro.html'
-CV2_URL = 'https://agem2024.github.io/SEGURITI-USC/cv_professional.html'
+PRICEBOOK_URL = 'https://agem2024.github.io/SEGURITI-USC/pricebook.html'
 CARD_URL = 'https://agem2024.github.io/SEGURITI-USC/card.html'
-NEONHUB_URL = 'https://neon-agent-hub.web.app/'
 
-# Morales Plumbing APPS (Mode App Links)
+# Morales Plumbing APPS (Solo Owner)
 MORALES_PLUMBING_APPS = [
     'https://ai.studio/apps/drive/1vikKncwaJRxWOANGeEcnchTAM96CqmnZ?fullscreenApplet=true',
     'https://ai.studio/apps/drive/1bMGhzGDqLL_aDfnSC78Ie_HnsF7b691I?fullscreenApplet=true',
@@ -1116,16 +1112,6 @@ MORALES_PLUMBING_APPS = [
     'https://ai.studio/apps/drive/1k_9YBvyIRIWIrSEZuIzoHRSH5Qauhpd_?fullscreenApplet=true',
     'https://ai.studio/apps/drive/1NNlIz45X8Pr8waX5P5p90CHzJ5uJv2WN?fullscreenApplet=true'
 ]
-
-# INDUSTRY PAGES
-INDUSTRY_URLS = {
-    'restaurant': 'https://agem2024.github.io/SEGURITI-USC/industry-restaurant.html',
-    'salon': 'https://agem2024.github.io/SEGURITI-USC/industry-salon.html',
-    'liquor': 'https://agem2024.github.io/SEGURITI-USC/industry-liquor.html',
-    'contractor': 'https://agem2024.github.io/SEGURITI-USC/industry-contractor.html',
-    'retail': 'https://agem2024.github.io/SEGURITI-USC/industry-retail.html',
-    'enterprise': 'https://agem2024.github.io/SEGURITI-USC/industry-enterprise.html',
-}
 
 def get_tts_url(text: str, lang: str = "es") -> str:
     """Genera URL de Google TTS (fallback)"""
@@ -1516,42 +1502,28 @@ async def telegram_webhook(req: Request, token: str = ""):
         if text_lower.startswith("/start"):
             menu = """[ONLINE] *Morales Plumbing CLOUD v4 ONLINE*
 
-*[DOC] AVAILABLE COMMANDS:*
+*[DOC] COMANDOS DISPONIBLES:*
 
-*[LINK] Shortcuts:*
-/acutor - Morales Plumbing Operations Manual
-/pb - Price Book v6.0 PRO
-/ld - Legal Docs & Contracts
-/apps - Orion Apps (8 links)
-/otp - Industry Solutions & Bots
+*[MORALES PLUMBING]:*
+/mp - Tarjeta Digital Oficial Morales Plumbing
+/tj - Tarjeta Digital Personal / Directa
+/pb - Price Book v6.0 PRO (495+ servicios)
+/ld - Portal Legal, Contratos y Facturas
+/manual - Manual Operativo del Sistema
 
-*[PRO] Professional:*
-/cv - Main CV
-/cv2 - ATS Professional Extended CV
-/tj - Digital Business Card
-/skills - Technical Skills
-/landing - Neon Hub
+*[VOZ E IA]:*
+/say [texto] - Nota de voz HD
+/orvoz [pregunta] - Respuesta IA + Nota de voz
+/tr [texto] a [idioma] - Traductor multilingue
 
-*[SERVICES] Industries:*
-/restaurant - Restaurants
-/salon - Beauty Salons
-/liquor - Liquor Stores
-/contractor - Contractors
-/retail - Retail
-/enterprise - Enterprise
+*[SISTEMA - SOLO OWNER]:*
+/status - Estado en vivo (24h)
+/stats - Metricas (7 dias)
+/reporte - Reporte KPI + Dashboard firmado
+/apps - Apps internas (Owner)
+/ayuda - Ayuda rapida
 
-*[VOICE] Voice & AI:*
-/say [text] - Natural HD Voice
-/orvoz [text] - AI + Voice
-/tr [text] to [language] - Translate
-
-*[SYSTEM] System (Owner):*
-/status - System Status
-/stats - Statistics
-/ayuda - Help / Commands
-
-_Multilingual Support: English (Primary) | Spanish (Secondary)_
-_Type any message to chat with Sofia Lin_"""
+_Soporte multilingue automatico: escriba o envie una nota de voz para hablar con Sofia Lin._"""
             await send_telegram_message(chat_id, menu)
             return {"ok": True}
         
@@ -1625,38 +1597,14 @@ Official platform to generate, sign, and review contracts, invoices, receipts, a
             await send_telegram_message(chat_id, msg_ld)
             return {"ok": True}
         
-        if text_lower.startswith("/apps") or text_lower == "links":
-            msg = "[APPS] *Morales Plumbing APPS (App Mode)*\n\n"
+        if (text_lower.startswith("/apps") or text_lower == "links") and is_owner:
+            msg = "[APPS] *Morales Plumbing APPS (Owner)*\n\n"
             for i, link in enumerate(MORALES_PLUMBING_APPS, 1):
                 msg += f"*App {i}:*\n{link}\n\n"
             await send_telegram_message(chat_id, msg)
             return {"ok": True}
         
-        if text_lower.startswith("/otp"):
-            await send_telegram_message(chat_id, f"[BOT] *MORALES PLUMBING PRODUCTS*\n\n[INDUSTRIES]:\n* /restaurant - Restaurants\n* /salon - Beauty Salons\n* /liquor - Liquor Stores\n* /contractor - Contractors\n* /retail - Retail\n* /enterprise - Enterprise\n\n[LINK] {MORALES_PLUMBING_BOTS_URL}")
-            return {"ok": True}
-        
-        # ============ INDUSTRIAS ============
-        if text_lower.startswith("/restaurant"):
-            await send_telegram_message(chat_id, f"[RESTAURANT] *RESTAURANTS*\n\n[LINK] {INDUSTRY_URLS['restaurant']}")
-            return {"ok": True}
-        if text_lower.startswith("/salon"):
-            await send_telegram_message(chat_id, f"[SALON] *BEAUTY SALONS*\n\n[LINK] {INDUSTRY_URLS['salon']}")
-            return {"ok": True}
-        if text_lower.startswith("/liquor"):
-            await send_telegram_message(chat_id, f"[LIQUOR] *LIQUOR STORES*\n\n[LINK] {INDUSTRY_URLS['liquor']}")
-            return {"ok": True}
-        if text_lower.startswith("/contractor"):
-            await send_telegram_message(chat_id, f"[CONTRACTOR] *CONTRACTORS*\n\n[LINK] {INDUSTRY_URLS['contractor']}")
-            return {"ok": True}
-        if text_lower.startswith("/retail"):
-            await send_telegram_message(chat_id, f"[RETAIL] *RETAIL*\n\n[LINK] {INDUSTRY_URLS['retail']}")
-            return {"ok": True}
-        if text_lower.startswith("/enterprise"):
-            await send_telegram_message(chat_id, f"[ENTERPRISE] *ENTERPRISE*\n\n[LINK] {INDUSTRY_URLS['enterprise']}")
-            return {"ok": True}
-        
-        # ============ PROFESIONAL (CV, TJ, Skills) ============
+        # ============ TARJETAS DIGITALES (/mp y /tj) ============
         if text_lower == "/mp" or text_lower == "mp":
             mp_text = """[SYSTEM] <b>MORALES PLUMBING</b>
 AI-INTEGRATED SERVICES
@@ -1675,41 +1623,9 @@ Lic. C-36 #1156542 | San Jose, CA
                 async with httpx.AsyncClient() as client:
                     await client.post(url, json=payload)
             return {"ok": True}
-            
 
-        if text_lower.startswith("/cv2"):
-            await send_telegram_message(chat_id, f"[CV] *CV VERSION 2 (Professional ATS)*\n\n[OK] ATS-friendly format with achievements\n[STATS] 21+ years experience\n[LINK] {CV2_URL}")
-            return {"ok": True}
-        
-        if text_lower.startswith("/cv"):
-            await send_telegram_message(chat_id, f"[CV] *PROFESSIONAL CV*\n\n[LINK] {CV_URL}\n\n[NAME] Alex G. Espinosa\n[ROLE] AI Architect | 21+ years experience\n\n_Use /cv2 for extended ATS version_")
-            return {"ok": True}
-        
         if text_lower.startswith("/tj") or text_lower.startswith("/card"):
             await send_telegram_message(chat_id, f"[PRO] *DIGITAL BUSINESS CARD*\n\n[LINK] {CARD_URL}\n\n[INFO] Instant digital contact")
-            return {"ok": True}
-        
-        if text_lower.startswith("/skills"):
-            await send_telegram_message(chat_id, """[SKILLS] *TECHNICAL SKILLS*
-
-[BOT] *AI & DEV:*
-* Multi-Agent Systems (Orion)
-* Generative AI (Gemini, GPT-4, Claude)
-* Node.js, Python, WhatsApp Automation
-
-[ENG] *ENGINEERING:*
-* Hydraulic & Sanitary Design
-* Cost Estimation & Quantity Takeoff
-* ISO 14001 Audit
-
-[PRO] *MANAGEMENT:*
-* Team Leadership
-* Complex Project Operations
-* Strategic Consulting""")
-            return {"ok": True}
-        
-        if text_lower.startswith("/landing"):
-            await send_telegram_message(chat_id, f"[HUB] *NEON AGENT HUB*\n\nGlobal agent access portal:\n[LINK] {NEONHUB_URL}")
             return {"ok": True}
         
         # ============ SISTEMA (SOLO OWNER) ============
@@ -1753,36 +1669,27 @@ Lic. C-36 #1156542 | San Jose, CA
             return {"ok": True}
         
         if text_lower.startswith("/ayuda") or text_lower == "help" or text_lower == "?":
-            ayuda = """[HELP] *MORALES PLUMBING CLOUD v4 - HELP*
+            ayuda = """[HELP] *MORALES PLUMBING CLOUD v4 - AYUDA*
 
-*[DOC] Shortcuts:*
-/acutor - Operations Manual
+*[MORALES PLUMBING]:*
+/mp - Tarjeta Digital Oficial Morales Plumbing
+/tj - Tarjeta Digital Personal / Directa
 /pb - Price Book v6.0 PRO
-/apps - Orion Apps (8 links)
-/otp - Products by Industry
+/ld - Portal Legal, Contratos y Facturas
+/manual - Manual Operativo
 
-*[SERVICES] Industries:*
-/restaurant /salon /liquor
-/contractor /retail /enterprise
+*[VOZ E IA]:*
+/say [texto] - Nota de voz HD
+/orvoz [pregunta] - IA + Nota de voz
+/tr [texto] a [idioma] - Traducir
 
-*[PRO] Professional:*
-/cv - Main CV
-/cv2 - Extended ATS CV
-/tj - Digital Business Card
-/skills - Skills
-/landing - Neon Hub
+*[SISTEMA - SOLO OWNER]:*
+/status - Estado (24h)
+/stats - Metricas (7 dias)
+/reporte - Reporte KPI y Dashboard
+/apps - Apps internas
 
-*[VOICE] Voice & AI:*
-/say [text] - Natural HD Voice
-/orvoz [text] - AI + Voice
-/tr [text] to [language] - Translate
-
-*[SYSTEM] System (Owner):*
-/status - Status
-/stats - Statistics
-
-_Universal Multilingual Support (All Languages: EN, ES, ZH, VI, TL, PT, FR, DE, IT, JA, KO, HI, AR, RU)_
-_Type any message to chat with Sofia Lin_"""
+_Soporte multilingue universal. Escriba cualquier mensaje o envie una nota de voz para hablar con Sofia Lin._"""
             await send_telegram_message(chat_id, ayuda)
             return {"ok": True}
         
