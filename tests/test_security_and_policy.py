@@ -154,3 +154,34 @@ def test_unified_visit_policy_in_prompts():
     assert "$68" in v9_src
     assert "20 miles" in v9_src
     assert "NO FIXED QUOTES OVER THE PHONE" in v9_src
+
+
+def test_telegram_webhook_secret_and_path_token(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "999999:AAtesttoken")
+    monkeypatch.setenv("TELEGRAM_WEBHOOK_SECRET", "super-secret-tg-header")
+    client = TestClient(main.app)
+
+    # Wrong path token -> 403
+    r_bad_path = client.post("/webhook/wrong-token", json={"update_id": 1})
+    assert r_bad_path.status_code == 403
+
+    # Missing secret header -> 403
+    r_no_hdr = client.post("/telegram/webhook", json={"update_id": 2})
+    assert r_no_hdr.status_code == 403
+
+    # Wrong secret header -> 403
+    r_bad_hdr = client.post(
+        "/telegram/webhook",
+        headers={"X-Telegram-Bot-Api-Secret-Token": "wrong-secret"},
+        json={"update_id": 3},
+    )
+    assert r_bad_hdr.status_code == 403
+
+    # Valid secret header -> 200
+    r_ok = client.post(
+        "/telegram/webhook",
+        headers={"X-Telegram-Bot-Api-Secret-Token": "super-secret-tg-header"},
+        json={"update_id": 4},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json().get("ok") is True

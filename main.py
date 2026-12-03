@@ -1438,8 +1438,21 @@ async def api_web_appointment(request: Request):
 @app.api_route("/telegram/webhook", methods=["GET", "POST"])
 @app.api_route("/webhook/{token:path}", methods=["GET", "POST"])
 async def telegram_webhook(req: Request, token: str = ""):
-    """Endpoint principal para recibir updates de Telegram (soporta paths y tokens codificados)"""
+    """Endpoint principal para recibir updates de Telegram (con validacion de token y secret header)"""
+    from fastapi.responses import JSONResponse
     try:
+        tok_cfg = (os.getenv("TELEGRAM_BOT_TOKEN") or TELEGRAM_TOKEN or "").strip()
+        if token and tok_cfg and not hmac.compare_digest(token.strip(), tok_cfg):
+            logger.warning("[TG WEBHOOK] Token de ruta invalido rechazado")
+            return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=403)
+
+        wh_secret = (os.getenv("TELEGRAM_WEBHOOK_SECRET") or "").strip()
+        if wh_secret:
+            hdr_secret = (req.headers.get("X-Telegram-Bot-Api-Secret-Token") or "").strip()
+            if not hdr_secret or not hmac.compare_digest(hdr_secret, wh_secret):
+                logger.warning("[TG WEBHOOK] X-Telegram-Bot-Api-Secret-Token invalido o ausente")
+                return JSONResponse({"ok": False, "error": "Invalid webhook secret"}, status_code=403)
+
         data = await req.json()
         
         if "message" not in data:
@@ -1655,10 +1668,12 @@ Lic. C-36 #1156542 | San Jose, CA
 
 <b>Digital Business Card:</b>
 <a href="https://agem2024.github.io/morales-plumbing-web/tarjeta_presentacion.html">Click here to open digital card</a>"""
-            url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-            payload = {"chat_id": chat_id, "text": mp_text, "parse_mode": "HTML"}
-            async with httpx.AsyncClient() as client:
-                await client.post(url, json=payload)
+            tok = (os.getenv("TELEGRAM_BOT_TOKEN") or TELEGRAM_TOKEN or "").strip()
+            if tok:
+                url = f"https://api.telegram.org/bot{tok}/sendMessage"
+                payload = {"chat_id": chat_id, "text": mp_text, "parse_mode": "HTML"}
+                async with httpx.AsyncClient() as client:
+                    await client.post(url, json=payload)
             return {"ok": True}
             
 
@@ -1804,19 +1819,27 @@ async def send_telegram_message(chat_id: int, text: str):
 
 async def send_telegram_voice(chat_id: int, voice_url: str):
     """Envia audio/voz a Telegram (URL)"""
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendVoice"
+    tok = (os.getenv("TELEGRAM_BOT_TOKEN") or TELEGRAM_TOKEN or "").strip()
+    if not tok:
+        return False
+    url = f"https://api.telegram.org/bot{tok}/sendVoice"
     payload = {"chat_id": chat_id, "voice": voice_url}
     async with httpx.AsyncClient() as client:
         await client.post(url, json=payload)
+    return True
 
 async def send_telegram_voice_bytes(chat_id: int, audio_bytes: bytes):
     """Envia audio como bytes a Telegram"""
     import io
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendVoice"
+    tok = (os.getenv("TELEGRAM_BOT_TOKEN") or TELEGRAM_TOKEN or "").strip()
+    if not tok:
+        return False
+    url = f"https://api.telegram.org/bot{tok}/sendVoice"
     files = {"voice": ("audio.mp3", io.BytesIO(audio_bytes), "audio/mpeg")}
     data = {"chat_id": chat_id}
     async with httpx.AsyncClient() as client:
         await client.post(url, data=data, files=files)
+    return True
 
 # ============ TWILIO VOICE ENDPOINTS ============
 from fastapi import Form

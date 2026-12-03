@@ -384,13 +384,21 @@
                 </div>
             </div>
 
-            <h3 style="margin-top: 2rem;">Lista de Comandos Nativos (Telegram)</h3>
+            <h3 style="margin-top: 2rem;">Lista de Comandos Nativos (Telegram - @Moralesplumbingbot)</h3>
             <table>
-                <tr><th>Comando</th><th>Acción</th></tr>
-                <tr><td><span class="badge badge-cmd">/acutor</span> o <span class="badge badge-cmd">/manual</span></td><td>Despliega este manual operativo.</td></tr>
-                <tr><td><span class="badge badge-cmd">/say [texto]</span></td><td>Genera una nota de voz mediante IA con el texto indicado.</td></tr>
-                <tr><td><span class="badge badge-cmd">/tr [txt] a [lang]</span></td><td>Traduce textos para comunicación multilingüe.</td></tr>
-                <tr><td><span class="badge badge-cmd">/status</span></td><td>Verifica si el servidor de Render y webhooks están activos.</td></tr>
+                <tr><th>Comando</th><th>Acceso</th><th>Acción</th></tr>
+                <tr><td><span class="badge badge-cmd">/start</span> / <span class="badge badge-cmd">/ayuda</span></td><td>Público</td><td>Menú principal CLOUD v4 y guía de comandos multilingüe.</td></tr>
+                <tr><td>Texto libre o Nota de voz</td><td>Público</td><td>Atención conversacional con Sofía Lin (Gemini + transcripción de audio) y agendamiento.</td></tr>
+                <tr><td><span class="badge badge-cmd">/say [texto]</span> / <span class="badge badge-cmd">/di</span></td><td>Público</td><td>Convierte texto en nota de voz HD (ElevenLabs / fallback Google TTS).</td></tr>
+                <tr><td><span class="badge badge-cmd">/orvoz [pregunta]</span></td><td>Público</td><td>Sofía Lin responde en texto y adjunta la respuesta en nota de voz.</td></tr>
+                <tr><td><span class="badge badge-cmd">/tr [txt] a [lang]</span></td><td>Público</td><td>Traduce textos al idioma indicado vía Gemini.</td></tr>
+                <tr><td><span class="badge badge-cmd">/acutor</span> / <span class="badge badge-cmd">/manual</span></td><td>Público</td><td>Despliega este manual operativo.</td></tr>
+                <tr><td><span class="badge badge-cmd">/pb</span> / <span class="badge badge-cmd">/ld</span> / <span class="badge badge-cmd">/apps</span> / <span class="badge badge-cmd">/otp</span></td><td>Público</td><td>Accesos directos a Price Book v6.0, Portal Legal/Contratos, Apps y Productos por Industria.</td></tr>
+                <tr><td><span class="badge badge-cmd">/mp</span> / <span class="badge badge-cmd">/tj</span> / <span class="badge badge-cmd">/cv</span> / <span class="badge badge-cmd">/cv2</span> / <span class="badge badge-cmd">/skills</span> / <span class="badge badge-cmd">/landing</span></td><td>Público</td><td>Tarjeta digital Morales Plumbing (C-36 #1156542), CV ATS, habilidades y Neon Hub.</td></tr>
+                <tr><td><span class="badge badge-cmd">/restaurant</span> <span class="badge badge-cmd">/salon</span> <span class="badge badge-cmd">/liquor</span> <span class="badge badge-cmd">/contractor</span> <span class="badge badge-cmd">/retail</span> <span class="badge badge-cmd">/enterprise</span></td><td>Público</td><td>Enlaces directos a soluciones por industria.</td></tr>
+                <tr><td><span class="badge badge-cmd">/status</span></td><td>Solo Owner</td><td>Estado en vivo: commit activo, SQLite, llamadas, citas, emergencias P0 y grabaciones 24h.</td></tr>
+                <tr><td><span class="badge badge-cmd">/stats</span></td><td>Solo Owner</td><td>Métricas 7 días: llamadas, spam bloqueado, transferencias, citas, conversión y leads parciales.</td></tr>
+                <tr><td><span class="badge badge-cmd">/reporte</span> / <span class="badge badge-cmd">/report [semanal]</span></td><td>Solo Owner</td><td>Reporte KPI diario o semanal con enlaces firmados al Dashboard Ejecutivo y última grabación.</td></tr>
             </table>
         </section>
 
