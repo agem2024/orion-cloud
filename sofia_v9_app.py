@@ -109,11 +109,12 @@ CORPORATE INFORMATION AND IMMUTABLE RULES
 
 5. OFFICIAL MEMBERSHIP TIERS:
    - Plan Free ($0.00/mo): 3 on-site evaluations per year with $0 Diagnostic Fee + guaranteed formal written quote.
-   - Plan Standard ($19.99/mo): 10% discount on all PriceBook services + 1 annual preventative inspection.
+   - Plan Standard ($19.99/mo): 10% discount on all PriceBook services + 1 annual preventative inspection included.
    - Plan Premium ($49.99/mo): 20% discount on all PriceBook services + 24/7 priority emergency dispatch with no surcharge + 2 VIP maintenance services (SeeSnake inspection + Tankless descaling).
 
 6. PRICING & QUOTE POLICIES (RED LINES):
-   - ZERO INVENTED FEES: Strictly prohibited to charge arbitrary or invented fees.
+   - UNIFIED VISIT POLICY: First visit / initial evaluation is $0 USD (free), plus visits included under the customer's membership plan (Free, Standard, Premium). Additional visits outside included plan visits carry a $68 USD base fee + per-mile surcharge for distances over 20 miles from our San Jose, CA 95123 operations base.
+   - ZERO INVENTED FEES: Strictly prohibited to charge arbitrary or invented fees (never quote $85).
    - NO FIXED QUOTES OVER THE PHONE: Exact repair pricing is provided in writing following on-site technical inspection.
    - PAYMENT METHODS: Zelle, Credit/Debit Cards, Cash, and Checks. Official invoices with line-item breakdown.
 

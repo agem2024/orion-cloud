@@ -1,13 +1,13 @@
 """
 Local Durable Persistence Layer (SQLite) for Sofia Lin Dispatch Bot.
-Stores conversation messages, call events, and appointments locally as a
-durable fallback and audit log alongside Supabase.
+Stores conversation messages, call events, call recordings, and appointments
+locally as a durable fallback and audit log alongside Supabase.
 """
 import os
 import json
 import sqlite3
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Any, Optional
 
 logger = logging.getLogger("SOFIA_LOCAL_STORE")
@@ -60,6 +60,23 @@ def init_db() -> None:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_call_sid ON call_events(call_sid, id)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS call_recordings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    recording_sid TEXT NOT NULL UNIQUE,
+                    call_sid TEXT,
+                    from_number TEXT,
+                    duration TEXT,
+                    channels TEXT,
+                    status TEXT,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_rec_created ON call_recordings(id DESC)"
             )
             conn.execute(
                 """
@@ -177,8 +194,67 @@ def get_recent_call_events(limit: int = 50) -> List[Dict[str, Any]]:
         return []
 
 
+def log_recording(
+    recording_sid: str,
+    call_sid: str = "",
+    from_number: str = "",
+    duration: str = "0",
+    channels: str = "2",
+    status: str = "completed",
+) -> None:
+    if not recording_sid:
+        return
+    try:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with _get_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO call_recordings (recording_sid, call_sid, from_number, duration, channels, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(recording_sid) DO UPDATE SET
+                    call_sid = COALESCE(NULLIF(excluded.call_sid, ''), call_recordings.call_sid),
+                    from_number = COALESCE(NULLIF(excluded.from_number, ''), call_recordings.from_number),
+                    duration = excluded.duration,
+                    channels = excluded.channels,
+                    status = excluded.status
+                """,
+                (
+                    str(recording_sid),
+                    str(call_sid or ""),
+                    str(from_number or ""),
+                    str(duration or "0"),
+                    str(channels or "2"),
+                    str(status or "completed"),
+                    now_iso,
+                ),
+            )
+            conn.commit()
+    except Exception as e:
+        logger.warning(f"Aviso log_recording SQLite: {e}")
+
+
+def get_recent_recordings(limit: int = 50) -> List[Dict[str, Any]]:
+    try:
+        lim = max(1, min(int(limit), 200))
+        with _get_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, recording_sid, call_sid, from_number, duration, channels, status, created_at
+                FROM call_recordings
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (lim,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+    except Exception as e:
+        logger.warning(f"Aviso get_recent_recordings SQLite: {e}")
+        return []
+
+
 def save_local_appointment(appt: Dict[str, Any]) -> Optional[int]:
     try:
+        created_at = appt.get("created_at") or datetime.now(timezone.utc).isoformat()
         with _get_conn() as conn:
             cur = conn.execute(
                 """
@@ -209,7 +285,7 @@ def save_local_appointment(appt: Dict[str, Any]) -> Optional[int]:
                     appt.get("scheduled_time", ""),
                     appt.get("google_calendar_link") or "",
                     appt.get("source", "phone"),
-                    appt.get("created_at") or datetime.now(timezone.utc).isoformat(),
+                    created_at,
                     1 if appt.get("confirmed") else 0,
                 ),
             )
@@ -218,6 +294,42 @@ def save_local_appointment(appt: Dict[str, Any]) -> Optional[int]:
     except Exception as e:
         logger.error(f"Error guardando cita en SQLite local store: {e}")
         return None
+
+
+def update_local_appointment_enrichment(
+    code: str,
+    technical_diagnosis: str = "",
+    materials: str = "",
+    safety_considerations: str = "",
+    google_calendar_link: str = "",
+    property_type: str = "",
+) -> None:
+    if not code:
+        return
+    try:
+        with _get_conn() as conn:
+            conn.execute(
+                """
+                UPDATE appointments
+                SET technical_diagnosis = COALESCE(NULLIF(?, ''), technical_diagnosis),
+                    materials = COALESCE(NULLIF(?, ''), materials),
+                    safety_considerations = COALESCE(NULLIF(?, ''), safety_considerations),
+                    google_calendar_link = COALESCE(NULLIF(?, ''), google_calendar_link),
+                    property_type = COALESCE(NULLIF(?, ''), property_type)
+                WHERE code = ?
+                """,
+                (
+                    str(technical_diagnosis or ""),
+                    str(materials or ""),
+                    str(safety_considerations or ""),
+                    str(google_calendar_link or ""),
+                    str(property_type or ""),
+                    str(code),
+                ),
+            )
+            conn.commit()
+    except Exception as e:
+        logger.warning(f"Aviso actualizando cita enriquecida {code}: {e}")
 
 
 def list_local_appointments(limit: int = 50, legacy_json_path: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -258,6 +370,102 @@ def list_local_appointments(limit: int = 50, legacy_json_path: Optional[str] = N
             logger.warning(f"Aviso leyendo legacy JSON appointments: {e}")
 
     return results
+
+
+def _parse_iso_utc(ts_str: str) -> Optional[datetime]:
+    if not ts_str:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def get_period_metrics(days: int = 1) -> Dict[str, Any]:
+    """Calcula metricas deterministas de operacion en los ultimos `days` dias."""
+    days_clean = max(1, int(days))
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days_clean)
+
+    call_sids = set()
+    spam_blocked = 0
+    transfers_initiated = 0
+    transfers_completed = 0
+    transfers_missed = 0
+    partial_leads = 0
+    emergencies_p0 = 0
+    appointments_count = 0
+    messages_total = 0
+    messages_by_channel: Dict[str, int] = {}
+    recordings_count = 0
+
+    try:
+        with _get_conn() as conn:
+            for r in conn.execute("SELECT call_sid, event_type, created_at FROM call_events").fetchall():
+                dt = _parse_iso_utc(r["created_at"])
+                if dt and dt < cutoff:
+                    continue
+                ev = str(r["event_type"] or "")
+                sid = str(r["call_sid"] or "")
+                if sid:
+                    call_sids.add(sid)
+                if ev == "spam_blocked":
+                    spam_blocked += 1
+                elif ev == "transfer_human":
+                    transfers_initiated += 1
+                elif ev == "transfer_completed":
+                    transfers_completed += 1
+                elif ev == "transfer_missed":
+                    transfers_missed += 1
+                elif ev == "partial_lead_hangup":
+                    partial_leads += 1
+                elif ev == "emergency_p0":
+                    emergencies_p0 += 1
+
+            for r in conn.execute("SELECT channel, role, created_at FROM conversation_messages").fetchall():
+                dt = _parse_iso_utc(r["created_at"])
+                if dt and dt < cutoff:
+                    continue
+                if str(r["role"] or "") == "user":
+                    messages_total += 1
+                    ch = str(r["channel"] or "other")
+                    messages_by_channel[ch] = messages_by_channel.get(ch, 0) + 1
+
+            for r in conn.execute("SELECT created_at FROM appointments").fetchall():
+                dt = _parse_iso_utc(r["created_at"])
+                if dt and dt < cutoff:
+                    continue
+                appointments_count += 1
+
+            for r in conn.execute("SELECT created_at FROM call_recordings").fetchall():
+                dt = _parse_iso_utc(r["created_at"])
+                if dt and dt < cutoff:
+                    continue
+                recordings_count += 1
+    except Exception as e:
+        logger.warning(f"Aviso calculando metricas SQLite: {e}")
+
+    total_calls = len(call_sids)
+    denom = max(total_calls - spam_blocked, 0)
+    conversion_rate_pct = round((appointments_count / denom) * 100.0, 1) if denom > 0 else 0.0
+
+    return {
+        "period_days": days_clean,
+        "total_calls": total_calls,
+        "spam_blocked": spam_blocked,
+        "transfers_initiated": transfers_initiated,
+        "transfers_completed": transfers_completed,
+        "transfers_missed": transfers_missed,
+        "partial_leads": partial_leads,
+        "emergencies_p0": emergencies_p0,
+        "appointments_count": appointments_count,
+        "conversion_rate_pct": conversion_rate_pct,
+        "messages_total": messages_total,
+        "messages_by_channel": messages_by_channel,
+        "recordings_count": recordings_count,
+    }
 
 
 init_db()

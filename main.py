@@ -1,6 +1,10 @@
 import os
 import logging
 import httpx
+import requests
+import hmac
+import hashlib
+import threading
 import re
 import time
 from datetime import datetime, timezone
@@ -16,11 +20,24 @@ from urllib.parse import quote
 from data_layer.local_store import (
     log_message as store_log_message,
     log_call_event as store_log_call_event,
+    log_recording as store_log_recording,
+    get_recent_recordings as store_get_recordings,
     save_local_appointment as store_save_appointment,
+    update_local_appointment_enrichment as store_update_appointment_enrichment,
     list_local_appointments as store_list_appointments,
     get_recent_messages as store_get_messages,
     get_recent_call_events as store_get_call_events,
+    get_period_metrics as store_get_period_metrics,
 )
+from data_layer.cloud_sync import (
+    sync_appointment_to_supabase,
+    sync_call_event_to_supabase,
+    sync_message_to_supabase,
+    sync_recording_to_supabase,
+)
+from services.schedule_parser import parse_scheduled_window
+from services.reporting import build_kpi_report
+from services.dashboard_html import render_executive_dashboard
 
 # Configuración
 app = FastAPI()
@@ -128,6 +145,154 @@ def _is_authorized_admin(request: Request) -> bool:
     return host in ("localhost", "127.0.0.1", "testserver") and client_ip in ("127.0.0.1", "::1", "testclient", "unknown")
 
 
+_ALLOWED_WEB_ORIGINS = (
+    "https://www.morales-plumbing.com",
+    "https://morales-plumbing.com",
+    "https://morales-plumbing-web.web.app",
+    "https://agem2024.github.io",
+    "https://orion-cloud-1.onrender.com",
+)
+
+
+def _is_authorized_web_or_admin(request: Request) -> bool:
+    """Autoriza llamadas admin (X-API-Key), DISPATCH_API_KEY, o solicitudes web de morales-plumbing.com."""
+    if _is_authorized_admin(request):
+        return True
+    dispatch_key = (os.getenv("DISPATCH_API_KEY") or "").strip()
+    provided = (request.headers.get("x-api-key") or "").strip()
+    if dispatch_key and provided and hmac.compare_digest(provided, dispatch_key):
+        return True
+    origin = (request.headers.get("origin") or "").strip().rstrip("/")
+    if origin in _ALLOWED_WEB_ORIGINS:
+        return True
+    referer = (request.headers.get("referer") or "").strip()
+    if any(referer == orig or referer.startswith(orig + "/") for orig in _ALLOWED_WEB_ORIGINS):
+        return True
+    return False
+
+
+HUMAN_DISPATCH_NUMBER = (os.getenv("HUMAN_DISPATCH_NUMBER") or "+16692342444").strip()
+_CRITICAL_GAS_RE = re.compile(r"(smell\s+gas|gas\s+leak|olor\s+a\s+gas|fuga\s+de\s+gas|huele\s+a\s+gas)", re.IGNORECASE)
+_CRITICAL_FLOOD_RE = re.compile(r"(active\s+flooding|burst\s+pipe|flooding|inundacion|se\s+esta\s+inundando|tuberia\s+rota|water\s+everywhere)", re.IGNORECASE)
+
+
+def _get_signing_secret() -> str:
+    return (
+        os.getenv("MEDIA_SIGNING_SECRET")
+        or os.getenv("ADMIN_API_KEY")
+        or os.getenv("TWILIO_AUTH_TOKEN")
+        or "sofia-local-signing-fallback"
+    ).strip()
+
+
+def _sign_resource_token(resource: str, ttl_seconds: int = 86400) -> tuple[str, int]:
+    exp_ts = int(time.time()) + max(60, int(ttl_seconds))
+    msg = f"{resource}:{exp_ts}".encode("utf-8")
+    sig = hmac.new(_get_signing_secret().encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return sig, exp_ts
+
+
+def _verify_resource_token(resource: str, sig: str, exp: str) -> bool:
+    if not sig or not exp:
+        return False
+    try:
+        exp_ts = int(exp)
+    except ValueError:
+        return False
+    if time.time() > exp_ts:
+        return False
+    expected = hmac.new(
+        _get_signing_secret().encode("utf-8"),
+        f"{resource}:{exp_ts}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(str(sig).strip(), expected)
+
+
+def _build_signed_url(base_url: str, path: str, resource: str, ttl_seconds: int = 86400) -> str:
+    sig, exp_ts = _sign_resource_token(resource, ttl_seconds=ttl_seconds)
+    clean_base = str(base_url or "").rstrip("/")
+    sep = "&" if "?" in path else "?"
+    return f"{clean_base}{path}{sep}sig={sig}&exp={exp_ts}"
+
+
+def _verify_twilio_signature(request: Request, form_params: dict) -> bool:
+    """Valida X-Twilio-Signature cuando ENFORCE_TWILIO_SIGNATURE=true."""
+    if (os.getenv("ENFORCE_TWILIO_SIGNATURE") or "false").strip().lower() != "true":
+        return True
+    tw_token = (os.getenv("TWILIO_AUTH_TOKEN") or "").strip()
+    if not tw_token:
+        return False
+    signature = (request.headers.get("x-twilio-signature") or "").strip()
+    if not signature:
+        return False
+    try:
+        from twilio.request_validator import RequestValidator
+        validator = RequestValidator(tw_token)
+        base_url = _get_base_url(request).rstrip("/")
+        full_url = f"{base_url}{request.url.path}"
+        if request.url.query:
+            full_url = f"{full_url}?{request.url.query}"
+        params = {str(k): str(v) for k, v in (form_params or {}).items()}
+        return bool(validator.validate(full_url, params, signature))
+    except Exception as exc:
+        logger.warning(f"[TWILIO SIG] Error validando firma: {exc}")
+        return False
+
+
+def _detect_critical_emergency(text: str) -> str:
+    val = str(text or "")
+    if _CRITICAL_GAS_RE.search(val):
+        return "gas_leak"
+    if _CRITICAL_FLOOD_RE.search(val):
+        return "active_flooding"
+    return ""
+
+
+def _log_message_dual(session_id: str, channel: str, role: str, lang: str, content: str) -> None:
+    store_log_message(session_id, channel, role, lang, content)
+    if (os.getenv("SUPABASE_URL") or "").strip() and (os.getenv("SUPABASE_KEY") or "").strip():
+        threading.Thread(
+            target=sync_message_to_supabase,
+            args=({"session_id": session_id, "channel": channel, "role": role, "lang": lang, "content": content},),
+            daemon=True,
+        ).start()
+
+
+def _log_call_event_dual(call_sid: str, from_number: str, event_type: str, lang: str = "en", detail: str = "") -> None:
+    store_log_call_event(call_sid, from_number, event_type, lang, detail)
+    if (os.getenv("SUPABASE_URL") or "").strip() and (os.getenv("SUPABASE_KEY") or "").strip():
+        threading.Thread(
+            target=sync_call_event_to_supabase,
+            args=({"call_sid": call_sid, "from_number": from_number, "event_type": event_type, "lang": lang, "detail": detail},),
+            daemon=True,
+        ).start()
+
+
+def _send_urgent_owner_alert(title: str, details: str) -> None:
+    """Envia alerta urgente por Telegram y Email al titular en un hilo seguro sin bloquear."""
+    def _dispatch():
+        tg_token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+        tg_chat = (os.getenv("TELEGRAM_OWNER_ID") or "").strip()
+        msg_body = f"{title}\n\n{details}\n\nCentral: (669) 213-4422 | Despacho: {HUMAN_DISPATCH_NUMBER}"
+        if tg_token and tg_chat:
+            try:
+                requests.post(
+                    f"https://api.telegram.org/bot{tg_token}/sendMessage",
+                    json={"chat_id": tg_chat, "text": msg_body},
+                    timeout=8,
+                )
+            except Exception as exc:
+                logger.warning(f"[URGENT ALERT TG] Error: {exc}")
+        try:
+            owner_email = (os.getenv("EMAIL_USER") or "moralesplumbing026@gmail.com").strip()
+            _send_email_universal(owner_email, title, text_body=msg_body)
+        except Exception as exc:
+            logger.warning(f"[URGENT ALERT EMAIL] Error: {exc}")
+
+    threading.Thread(target=_dispatch, daemon=True).start()
+
+
 def redact_sensitive_output(text: str) -> str:
     """Firewall determinista de salida: impide fugas de API keys, tokens, credenciales o direccion personal."""
     if not text:
@@ -224,11 +389,14 @@ CORPORATE INFORMATION AND IMMUTABLE RULES
    - Step 9 (Confirmation & Official Code): Once all information is gathered, state the official confirmation code (e.g. MP-XXXX), confirm Plan Free ($0 Diagnostic Fee) under C-36 Lic. #1156542, and thank the customer.
 
 5. PRICING POLICIES & OFFICIAL MEMBERSHIP TIERS (RED LINES):
-   - FORBIDDEN TO GIVE FIXED REPAIR PRICES OVER THE PHONE: Explain politely that under the California Plumbing Code (CPC), exact repair costs are determined after in-person technical evaluation.
+   - FORBIDDEN TO GIVE FIXED REPAIR PRICES OVER THE PHONE/CHAT: Explain politely that under the California Plumbing Code (CPC), exact repair costs are determined after in-person technical inspection.
+   - UNIFIED VISIT PRICING POLICY:
+     * First visit / initial evaluation: $0 USD (free), plus the visits included under the customer's membership plan (Free, Standard, Premium).
+     * Additional visits outside included plan visits: $68 USD base fee + per-mile surcharge for distances over 20 miles from our San Jose, CA 95123 operations base.
    - ZERO INVENTED FEES: Never quote invented fees (strictly prohibited to quote $85 diagnostic fees).
    - OFFICIAL MEMBERSHIP PLANS:
      * Plan Free ($0.00/mo): 3 on-site evaluations per year with $0 Diagnostic Fee + guaranteed formal written quote.
-     * Plan Standard ($19.99/mo): 10% discount on all PriceBook services + 1 annual preventative inspection.
+     * Plan Standard ($19.99/mo): 10% discount on all PriceBook services + 1 annual preventative inspection included.
      * Plan Premium ($49.99/mo): 20% discount on all PriceBook services + 24/7 priority emergency dispatch with no surcharge + 2 VIP maintenance services (SeeSnake inspection + Tankless descaling).
 
 5B. CRITICAL EMERGENCY & LIFE-SAFETY PROTOCOLS (MANDATORY FIRST RESPONSE):
@@ -343,7 +511,7 @@ def sanitize_text_for_speech(text: str, lang: str = "en") -> str:
     s = re.sub(r'[*_`~>|\^]', ' ', s)
     
     # 10. Viñetas y marcadores graficos
-    s = re.sub(r'[•◦▪▫◆●■★☆\-–—]\s+', ', ', s)
+    s = re.sub(r'[•◦▪▫◆●■\u2605\u2606\-–—]\s+', ', ', s)
     
     # 11. Parentesis, corchetes, llaves: reemplazarlos por comas para entonacion humana natural
     s = re.sub(r'[\[\]{}()]', ', ', s)
@@ -687,7 +855,15 @@ def sofia_text_chat(text: str, user_id: str, lang: str = "auto", caller_phone: s
         text_sessions[user_id] = [{"role": "system", "content": _SOFIA_SYSTEM_PROMPT}]
 
     text_sessions[user_id].append({"role": "user", "content": text})
-    store_log_message(user_id, channel_name, "user", actual_lang, text)
+    _log_message_dual(user_id, channel_name, "user", actual_lang, text)
+
+    emerg_kind = _detect_critical_emergency(text)
+    if emerg_kind:
+        _log_call_event_dual(user_id, caller_phone or user_id, "emergency_p0", actual_lang, f"{emerg_kind}: {text[:250]}")
+        _send_urgent_owner_alert(
+            f"[EMERGENCIA P0 - {emerg_kind.upper()}]",
+            f"Canal: {channel_name}\nSesion/ID: {user_id}\nTelefono: {caller_phone or 'N/A'}\nMensaje: {text[:400]}",
+        )
 
     # --- Intentar extraer datos de cita del historial completo cuando haya datos esenciales ---
     history_text = "\n".join(
@@ -782,7 +958,7 @@ JSON:"""
             del text_sessions[user_id]
             
             if actual_lang == "es":
-                return (
+                confirm_msg = (
                     f"[ORDEN] *MORALES PLUMBING - CONFIRMACION DE CITA DE SERVICIO*\n\n"
                     f"[TICKET] *Codigo de Confirmacion:* `{code}`\n"
                     f"[CLIENTE] *Cliente:* {name} ({owner_status})\n"
@@ -802,7 +978,7 @@ JSON:"""
                     f"[WEB] *Web:* www.morales-plumbing.com"
                 )
             elif actual_lang == "zh":
-                return (
+                confirm_msg = (
                     f"[ORDEN] *MORALES PLUMBING - 服务预约确认单*\n\n"
                     f"[TICKET] *确认编号:* `{code}`\n"
                     f"[CLIENTE] *客户姓名:* {name} ({owner_status})\n"
@@ -822,7 +998,7 @@ JSON:"""
                     f"[WEB] *官网:* www.morales-plumbing.com"
                 )
             elif actual_lang == "vi":
-                return (
+                confirm_msg = (
                     f"[ORDEN] *MORALES PLUMBING - XÁC NHẬN LỊCH HẸN DỊCH VỤ*\n\n"
                     f"[TICKET] *Mã Xác Nhận:* `{code}`\n"
                     f"[CLIENTE] *Khách Hàng:* {name} ({owner_status})\n"
@@ -842,7 +1018,7 @@ JSON:"""
                     f"[WEB] *Web:* www.morales-plumbing.com"
                 )
             elif actual_lang == "tl":
-                return (
+                confirm_msg = (
                     f"[ORDEN] *MORALES PLUMBING - KUMPIRMASYON NG APPOINTMENT*\n\n"
                     f"[TICKET] *Confirmation Code:* `{code}`\n"
                     f"[CLIENTE] *Pangalan:* {name} ({owner_status})\n"
@@ -862,7 +1038,7 @@ JSON:"""
                     f"[WEB] *Web:* www.morales-plumbing.com"
                 )
             else:
-                return (
+                confirm_msg = (
                     f"[ORDEN] *MORALES PLUMBING - SERVICE APPOINTMENT CONFIRMATION*\n\n"
                     f"[TICKET] *Confirmation Code:* `{code}`\n"
                     f"[CLIENTE] *Customer:* {name} ({owner_status})\n"
@@ -881,6 +1057,8 @@ JSON:"""
                     f"[TELEFONO] *Office:* (669) 213-4422 | *Direct Dispatch:* (669) 234-2444\n"
                     f"[WEB] *Web:* www.morales-plumbing.com"
                 )
+            _log_message_dual(user_id, channel_name, "assistant", actual_lang, confirm_msg)
+            return confirm_msg
 
     # --- Respuesta conversacional con historial y contexto completo del manual ---
     try:
@@ -905,7 +1083,7 @@ JSON:"""
             max_tokens=800
         )
         text_sessions[user_id].append({"role": "assistant", "content": ai_reply})
-        store_log_message(user_id, channel_name, "assistant", actual_lang, ai_reply)
+        _log_message_dual(user_id, channel_name, "assistant", actual_lang, ai_reply)
         return ai_reply
     except Exception as e:
         logger.error(f"Sofia text chat error: {e}")
@@ -914,7 +1092,7 @@ JSON:"""
             if actual_lang == "es"
             else "I would be glad to help you here at Morales Plumbing. Could you please share your service address and phone number so we can dispatch a technician?"
         )
-        store_log_message(user_id, channel_name, "assistant", actual_lang, fallback_reply)
+        _log_message_dual(user_id, channel_name, "assistant", actual_lang, fallback_reply)
         return fallback_reply
 
 
@@ -1196,7 +1374,7 @@ async def preload_voice_assets():
 # ============ WEB CHAT API ============
 @app.post("/api/chat")
 async def web_chat(request: Request):
-    """Endpoint para el chatbot web XONA (con rate limit y limite de longitud)"""
+    """Endpoint para el chatbot web (sesiones aisladas por visitante y keep-alive sin contaminar logs)"""
     from fastapi.responses import JSONResponse
     lang = "auto"
     try:
@@ -1205,16 +1383,24 @@ async def web_chat(request: Request):
         data = await request.json()
         message = str(data.get("message", "")).strip()[:1500]
         lang = str(data.get("lang", "auto") or "auto")[:5]
-        
+
+        if message == "__ping__":
+            return {"response": "ok", "lang": "en", "error": False}
+
         if not message:
             error_msg = "Por favor envia un mensaje." if lang == "es" else "Please send a message."
             return {"response": error_msg, "error": True}
-        
+
+        raw_sid = str(data.get("session_id") or "").strip()[:80]
+        if raw_sid:
+            session_id = raw_sid if raw_sid.startswith("web_") else f"web_{raw_sid}"
+        else:
+            fp_src = f"{_get_client_ip(request)}|{request.headers.get('user-agent', '')}"
+            session_id = f"web_{hashlib.sha256(fp_src.encode('utf-8')).hexdigest()[:12]}"
+
         detected_lang = detect_customer_language(message) if lang == "auto" else lang
-        response = sofia_chat(message, detected_lang)
-        store_log_message("web_chat", "web", "user", detected_lang, message)
-        store_log_message("web_chat", "web", "assistant", detected_lang, response)
-        return {"response": response, "lang": detected_lang, "error": False}
+        response = sofia_text_chat(message, user_id=session_id, lang=detected_lang)
+        return {"response": response, "lang": detected_lang, "session_id": session_id, "error": False}
     except Exception as e:
         logger.error(f"Web chat error: {e}")
         error_msg = "Error procesando la solicitud." if lang == "es" else "Error processing request."
@@ -1265,11 +1451,45 @@ async def telegram_webhook(req: Request, token: str = ""):
         lang_code = msg["from"].get("language_code", "en")
         raw_lang = str(lang_code)[:2].lower() if lang_code else "en"
         lang = raw_lang
+        try:
+            owner_env = int((os.getenv("TELEGRAM_OWNER_ID") or "").strip() or OWNER_ID)
+        except Exception:
+            owner_env = OWNER_ID
+        is_owner = (int(user_id) == owner_env)
 
-
-        # Manejo de voz entrante
+        # Manejo de voz entrante con transcripcion Gemini
         if "voice" in msg:
-            await send_telegram_message(chat_id, "[VOICE] Audio message received. Voice transcription processing.")
+            file_id = (msg.get("voice") or {}).get("file_id")
+            tok = (os.getenv("TELEGRAM_BOT_TOKEN") or TELEGRAM_TOKEN or "").strip()
+            transcribed = ""
+            if file_id and tok:
+                try:
+                    async with httpx.AsyncClient(timeout=15.0) as client:
+                        f_meta = await client.get(f"https://api.telegram.org/bot{tok}/getFile", params={"file_id": file_id})
+                        file_path = (f_meta.json().get("result") or {}).get("file_path")
+                        if file_path:
+                            audio_resp = await client.get(f"https://api.telegram.org/file/bot{tok}/{file_path}")
+                            if audio_resp.status_code == 200 and audio_resp.content:
+                                g_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GEMINI_KEY") or "").strip()
+                                if g_key:
+                                    from google import genai
+                                    from google.genai import types as g_types
+                                    g_cli = genai.Client(api_key=g_key)
+                                    g_resp = g_cli.models.generate_content(
+                                        model="gemini-2.5-flash",
+                                        contents=[
+                                            g_types.Part.from_bytes(data=audio_resp.content, mime_type="audio/ogg"),
+                                            "Transcribe this voice message accurately in its original language. Return only the transcription text.",
+                                        ],
+                                    )
+                                    transcribed = (g_resp.text or "").strip()
+                except Exception as v_err:
+                    logger.warning(f"[TG VOICE] Aviso transcripcion: {v_err}")
+            if transcribed:
+                reply = sofia_text_chat(transcribed, f"tg_{user_id}", detect_customer_language(transcribed))
+                await send_telegram_message(chat_id, f"*Transcripcion:* {transcribed}\n\n{reply}")
+            else:
+                await send_telegram_message(chat_id, "Recibimos su nota de voz. Por favor escriba su direccion y problema para coordinar la visita.")
             return {"ok": True}
         
         # Manejo de texto
@@ -1479,11 +1699,42 @@ Lic. C-36 #1156542 | San Jose, CA
         
         # ============ SISTEMA (SOLO OWNER) ============
         if text_lower.startswith("/status") and is_owner:
-            await send_telegram_message(chat_id, "[STATUS] *Morales Plumbing CLOUD STATUS*\n\n[OK] Brain: Online\n[OK] Webhook: Active\n[OK] API: Running\n[OK] TTS: Enabled\n\n[LINK] https://orion-cloud-1.onrender.com")
+            m24 = store_get_period_metrics(days=1)
+            commit_sha = (os.getenv("RENDER_GIT_COMMIT") or os.getenv("GIT_COMMIT") or "local-20261203")[:7]
+            await send_telegram_message(
+                chat_id,
+                f"[STATUS] *MORALES PLUMBING - SOFIA LIN CLOUD*\n\n"
+                f"- Commit: `{commit_sha}`\n"
+                f"- SQLite Local: Activo\n"
+                f"- Llamadas 24h: {m24.get('total_calls', 0)}\n"
+                f"- Citas 24h: {m24.get('appointments_count', 0)}\n"
+                f"- Emergencias P0 24h: {m24.get('emergencies_p0', 0)}\n"
+                f"- Grabaciones 24h: {m24.get('recordings_count', 0)}\n"
+                f"- URL: https://orion-cloud-1.onrender.com",
+            )
             return {"ok": True}
-        
+
         if text_lower.startswith("/stats") and is_owner:
-            await send_telegram_message(chat_id, "[STATS] *STATISTICS*\n\n[BOT] System: Sofia Lin v4.0\n[HOST] Host: Render\n[AI] AI Engine: Google Gemini 3.5\n[VOICE] Voice TTS: ElevenLabs Turbo v2.5\n\n_100% Cloud Architecture_")
+            m7 = store_get_period_metrics(days=7)
+            await send_telegram_message(
+                chat_id,
+                f"[STATS] *METRICAS 7 DIAS - SOFIA LIN*\n\n"
+                f"- Llamadas: {m7.get('total_calls', 0)} (Spam blq: {m7.get('spam_blocked', 0)})\n"
+                f"- Transferencias: {m7.get('transfers_completed', 0)} OK / {m7.get('transfers_missed', 0)} Perdidas\n"
+                f"- Citas: {m7.get('appointments_count', 0)} (Conversion: {m7.get('conversion_rate_pct', 0.0)}%)\n"
+                f"- Leads parciales: {m7.get('partial_leads', 0)}\n"
+                f"- Mensajes: {m7.get('messages_total', 0)}\n"
+                f"- Grabaciones: {m7.get('recordings_count', 0)}",
+            )
+            return {"ok": True}
+
+        if (text_lower.startswith("/reporte") or text_lower.startswith("/report")) and is_owner:
+            period = "weekly" if "seman" in text_lower or "week" in text_lower else "daily"
+            base_url = _get_base_url(req)
+            dash_url = _build_signed_url(base_url, "/admin/dashboard", "dashboard:admin", ttl_seconds=86400)
+            rec_url = _build_signed_url(base_url, "/voice/recordings/latest", "recordings:latest", ttl_seconds=86400)
+            rep = build_kpi_report(period=period, dashboard_url=dash_url, recordings_url=rec_url)
+            await send_telegram_message(chat_id, rep["telegram_text"])
             return {"ok": True}
         
         if text_lower.startswith("/ayuda") or text_lower == "help" or text_lower == "?":
@@ -1531,38 +1782,24 @@ _Type any message to chat with Sofia Lin_"""
     return {"ok": True}
 
 async def send_telegram_message(chat_id: int, text: str):
-    """Envía mensaje de texto a Telegram de forma infalible vía curl o HTTP"""
-    tok = os.getenv("TELEGRAM_BOT_TOKEN") or TELEGRAM_TOKEN
+    """Envia mensaje de texto a Telegram via httpx asincrono con fallback a texto plano."""
+    tok = (os.getenv("TELEGRAM_BOT_TOKEN") or TELEGRAM_TOKEN or "").strip()
     if not tok:
         logger.error("TELEGRAM_BOT_TOKEN no configurado")
         return False
     url = f"https://api.telegram.org/bot{tok}/sendMessage"
-    payload_str = json.dumps({"chat_id": chat_id, "text": text, "parse_mode": "Markdown"})
-    
-    # 1. Intentar con curl.exe --ssl-no-revoke (Bypass de revocación SSL de Windows)
     try:
-        import subprocess
-        cmd = ["curl.exe", "--ssl-no-revoke", "-s", "-X", "POST", url, "-H", "Content-Type: application/json", "-d", payload_str]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-        if '"ok":true' in res.stdout:
-            return True
-        # Si falló por markdown, reintentar en texto plano
-        plain_payload_str = json.dumps({"chat_id": chat_id, "text": text})
-        cmd_plain = ["curl.exe", "--ssl-no-revoke", "-s", "-X", "POST", url, "-H", "Content-Type: application/json", "-d", plain_payload_str]
-        res_plain = subprocess.run(cmd_plain, capture_output=True, text=True, timeout=10)
-        if '"ok":true' in res_plain.stdout:
-            return True
-    except Exception as curl_err:
-        logger.warning(f"Aviso curl Telegram: {curl_err}")
-
-    # 2. Respaldo HTTP asíncrono
-    try:
-        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
-            resp = await client.post(url, json={"chat_id": chat_id, "text": text})
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(url, json={"chat_id": chat_id, "text": text, "parse_mode": "Markdown"})
             if resp.status_code == 200:
                 return True
+            if resp.status_code == 400:
+                resp_plain = await client.post(url, json={"chat_id": chat_id, "text": text})
+                if resp_plain.status_code == 200:
+                    return True
+            logger.warning(f"[TG SEND] HTTP {resp.status_code}: {resp.text[:200]}")
     except Exception as e:
-        logger.error(f"Error crítico en send_telegram_message: {e}")
+        logger.error(f"Error critico en send_telegram_message: {e}")
     return False
 
 async def send_telegram_voice(chat_id: int, voice_url: str):
@@ -1737,10 +1974,8 @@ def create_google_calendar_event(name: str, phone: str, address: str, diagnosis:
             )
         service = build('calendar', 'v3', credentials=creds)
 
-        # Determinar horario aproximado en UTC
-        now_dt = datetime.datetime.now(datetime.timezone.utc)
-        start_time = now_dt + datetime.timedelta(hours=1)
-        end_time = start_time + datetime.timedelta(hours=2)
+        # Determinar fecha y ventana real en California (America/Los_Angeles)
+        start_time, end_time = parse_scheduled_window(scheduled_time, is_emergency=is_emergency)
 
         event_body = {
             'summary': f"{'[ALERTA] EMERGENCIA' if is_emergency else '[ORDEN]'} [{code}] {name} - {diagnosis[:40]}",
@@ -1991,32 +2226,18 @@ def _execute_save_appointment_pipeline(code: str, name: str, phone: str, email: 
             "confirmed": False
         }
 
-        # Guardar en Supabase (Base de Datos Principal) con Fallback Local Automático
-        saved_in_supabase = False
-        if SUPABASE_URL and SUPABASE_KEY:
-            try:
-                headers = {
-                    "apikey": SUPABASE_KEY,
-                    "Authorization": f"Bearer {SUPABASE_KEY}",
-                    "Content-Type": "application/json",
-                    "Prefer": "return=minimal"
-                }
-                supabase_payload = {
-                    "customer_name": name,
-                    "customer_phone": phone,
-                    "service_address": address,
-                    "issue_description": f"Cliente: {diagnosis} | Inmueble: {property_type} ({owner_status}) | Presente: {present_person} | Accesos/Seguridad: {access_notes}",
-                    "status": "pending",
-                    "channel": source
-                }
-                sb_res = requests.post(f"{SUPABASE_URL}/rest/v1/appointments", headers=headers, json=supabase_payload, timeout=5)
-                if sb_res.status_code in (200, 201):
-                    saved_in_supabase = True
-                    logger.info(f"[CALENDAR] Cita guardada en SUPABASE: {name} (Código: {code})")
-                else:
-                    logger.warning(f"Aviso Supabase HTTP {sb_res.status_code}: {sb_res.text}")
-            except Exception as sb_e:
-                logger.error(f"Error guardando en Supabase (activando fallback local): {sb_e}")
+        # Actualizar registro local SQLite con diagnostico CPC y link de Calendar
+        store_update_appointment_enrichment(
+            code=code,
+            technical_diagnosis=tech_diag,
+            materials=tech_mat,
+            safety_considerations=tech_safety,
+            google_calendar_link=cal_link or "",
+            property_type=property_type,
+        )
+
+        # Guardar en Supabase (esquema completo con fallback legado automatico)
+        saved_in_supabase = sync_appointment_to_supabase(appointment)
 
         # Si Supabase no está configurado o falló la conexión, mantener tambien archivo legacy JSON
         if not saved_in_supabase:
@@ -2293,6 +2514,8 @@ def ask_voice_ai(user_input: str, call_sid: str, lang: str = "en") -> str:
 @app.get("/api/appointments")
 def get_appointments(request: Request, limit: int = 50):
     from fastapi.responses import JSONResponse
+    if not _check_rate_limit(_get_client_ip(request), "admin_appointments", max_requests=30, window_seconds=60):
+        return JSONResponse({"error": "Rate limit exceeded"}, status_code=429)
     if not _is_authorized_admin(request):
         return JSONResponse({"error": "Forbidden"}, status_code=403)
     source = "local_sqlite"
@@ -2311,6 +2534,8 @@ def get_appointments(request: Request, limit: int = 50):
 @app.get("/api/messages")
 def get_saved_messages(request: Request, session_id: str = None, limit: int = 50):
     from fastapi.responses import JSONResponse
+    if not _check_rate_limit(_get_client_ip(request), "admin_messages", max_requests=30, window_seconds=60):
+        return JSONResponse({"error": "Rate limit exceeded"}, status_code=429)
     if not _is_authorized_admin(request):
         return JSONResponse({"error": "Forbidden"}, status_code=403)
     msgs = store_get_messages(session_id=session_id, limit=limit)
@@ -2319,6 +2544,8 @@ def get_saved_messages(request: Request, session_id: str = None, limit: int = 50
 @app.get("/api/call-events")
 def get_call_events(request: Request, limit: int = 50):
     from fastapi.responses import JSONResponse
+    if not _check_rate_limit(_get_client_ip(request), "admin_call_events", max_requests=30, window_seconds=60):
+        return JSONResponse({"error": "Rate limit exceeded"}, status_code=429)
     if not _is_authorized_admin(request):
         return JSONResponse({"error": "Forbidden"}, status_code=403)
     events = store_get_call_events(limit=limit)
@@ -2384,11 +2611,12 @@ CORPORATE INFORMATION AND IMMUTABLE RULES
 
 5. OFFICIAL MEMBERSHIP TIERS:
    - Plan Free ($0.00/mo): 3 on-site evaluations per year with $0 Diagnostic Fee + guaranteed formal written quote.
-   - Plan Standard ($19.99/mo): 10% discount on all PriceBook services + 1 annual preventative inspection.
+   - Plan Standard ($19.99/mo): 10% discount on all PriceBook services + 1 annual preventative inspection included.
    - Plan Premium ($49.99/mo): 20% discount on all PriceBook services + 24/7 priority emergency dispatch with no surcharge + 2 VIP maintenance services (SeeSnake inspection + Tankless descaling).
 
 6. PRICING & QUOTE POLICIES (RED LINES):
-   - ZERO INVENTED FEES: Strictly prohibited to charge arbitrary or invented fees.
+   - UNIFIED VISIT POLICY: First visit / initial evaluation is $0 USD (free), plus visits included under the customer's membership plan (Free, Standard, Premium). Additional visits outside included plan visits carry a $68 USD base fee + per-mile surcharge for distances over 20 miles from our San Jose, CA 95123 operations base.
+   - ZERO INVENTED FEES: Strictly prohibited to charge arbitrary or invented fees (never quote $85).
    - NO FIXED QUOTES OVER THE PHONE: Exact repair pricing is provided in writing following on-site technical inspection.
    - PAYMENT METHODS: Zelle, Credit/Debit Cards, Cash, and Checks. Official invoices with line-item breakdown.
 
@@ -2444,43 +2672,70 @@ def _start_call_recording_bg(call_sid: str, base_url: str = ""):
 async def voice_recording_status(request: Request):
     """Callback de Twilio cuando finaliza la grabacion de una llamada"""
     form_data = await request.form() if request.method == "POST" else request.query_params
+    if request.method == "POST" and not _verify_twilio_signature(request, dict(form_data)):
+        return Response(content="Forbidden", status_code=403)
     rec_sid = form_data.get("RecordingSid")
-    call_sid = form_data.get("CallSid")
-    duration = form_data.get("RecordingDuration", "0")
+    call_sid = form_data.get("CallSid") or ""
+    duration = str(form_data.get("RecordingDuration", "0"))
+    channels = str(form_data.get("RecordingChannels", "2"))
+    rec_status = str(form_data.get("RecordingStatus", "completed"))
     base_url = _get_base_url(request)
-    
+
     if rec_sid:
         logger.info(f"[GRABACION] Grabacion completada: SID {rec_sid} (Duracion: {duration}s)")
+        store_log_recording(
+            recording_sid=rec_sid,
+            call_sid=call_sid,
+            duration=duration,
+            channels=channels,
+            status=rec_status,
+        )
+        if (os.getenv("SUPABASE_URL") or "").strip() and (os.getenv("SUPABASE_KEY") or "").strip():
+            threading.Thread(
+                target=sync_recording_to_supabase,
+                args=({
+                    "recording_sid": rec_sid,
+                    "call_sid": call_sid,
+                    "duration": duration,
+                    "channels": channels,
+                    "status": rec_status,
+                },),
+                daemon=True,
+            ).start()
         try:
-            tg_token = os.getenv("TELEGRAM_BOT_TOKEN")
-            tg_chat = os.getenv("TELEGRAM_OWNER_ID")
+            tg_token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+            tg_chat = (os.getenv("TELEGRAM_OWNER_ID") or "").strip()
             if tg_token and tg_chat:
-                direct_url = f"{base_url}/voice/recording/{rec_sid}.mp3"
-                panel_url = f"{base_url}/voice/recordings/latest"
+                direct_url = _build_signed_url(base_url, f"/voice/recording/{rec_sid}.mp3", f"recording:{rec_sid}", ttl_seconds=604800)
+                panel_url = _build_signed_url(base_url, "/voice/recordings/latest", "recordings:latest", ttl_seconds=604800)
                 text_msg = (
-                    f"<b>[AUDIO] NUEVA GRABACIÓN DE LLAMADA DISPONIBLE [AUDIO]</b>\n\n"
-                    f"• <b>Recording SID:</b> <code>{rec_sid}</code>\n"
-                    f"• <b>Call SID:</b> <code>{call_sid}</code>\n"
-                    f"• <b>Duración:</b> {duration}s (Doble Canal)\n"
-                    f"• <b>Escuchar Audio:</b> <a href=\"{direct_url}\">Reproducir Grabación MP3</a>\n"
-                    f"• <b>Panel Completo:</b> <a href=\"{panel_url}\">Historial de Grabaciones</a>"
+                    f"<b>[AUDIO] NUEVA GRABACION DE LLAMADA DISPONIBLE</b>\n\n"
+                    f"- <b>Recording SID:</b> <code>{rec_sid}</code>\n"
+                    f"- <b>Call SID:</b> <code>{call_sid}</code>\n"
+                    f"- <b>Duracion:</b> {duration}s (Canales: {channels})\n"
+                    f"- <b>Escuchar Audio:</b> <a href=\"{direct_url}\">Reproducir Grabacion MP3</a>\n"
+                    f"- <b>Panel Completo:</b> <a href=\"{panel_url}\">Historial de Grabaciones</a>"
                 )
-                requests.post(
-                    f"https://api.telegram.org/bot{tg_token}/sendMessage",
-                    json={"chat_id": tg_chat, "text": text_msg, "parse_mode": "HTML"},
-                    timeout=10
-                )
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    await client.post(
+                        f"https://api.telegram.org/bot{tg_token}/sendMessage",
+                        json={"chat_id": tg_chat, "text": text_msg, "parse_mode": "HTML"},
+                    )
         except Exception as e:
             logger.warning(f"Aviso notificacion grabacion Telegram: {e}")
-            
+
     return {"status": "ok", "recording_sid": rec_sid}
+
 
 @app.get("/voice/recording/{recording_sid}.mp3")
 async def get_recording_audio(recording_sid: str, request: Request):
-    """Proxy seguro de streaming de grabaciones de Twilio (protegido contra acceso externo y SSRF)"""
+    """Proxy seguro de streaming de grabaciones de Twilio (admin o enlace firmado HMAC)"""
     from fastapi.responses import Response
-    import requests
-    if not _is_authorized_admin(request):
+    if not _check_rate_limit(_get_client_ip(request), "admin_recording_stream", max_requests=40, window_seconds=60):
+        return Response(content="Rate limit exceeded", status_code=429)
+    sig = request.query_params.get("sig", "")
+    exp = request.query_params.get("exp", "")
+    if not (_is_authorized_admin(request) or _verify_resource_token(f"recording:{recording_sid}", sig, exp)):
         return Response(content="Forbidden", status_code=403)
     if not re.fullmatch(r"RE[0-9a-fA-F]{32}", recording_sid or ""):
         return Response(content="Invalid Recording SID", status_code=400)
@@ -2505,31 +2760,51 @@ async def get_recording_audio(recording_sid: str, request: Request):
         logger.error(f"Error en proxy de grabacion: {e}")
         return Response(content="Error de conexion", status_code=500)
 
+
 @app.get("/voice/recordings/latest")
 async def get_latest_recordings_player(request: Request):
-    """Reproductor web directo de grabaciones telefónicas de Morales Plumbing (acceso autorizado)"""
+    """Reproductor web directo de grabaciones telefonicas de Morales Plumbing (admin o enlace firmado)"""
     from fastapi.responses import HTMLResponse, Response
-    if not _is_authorized_admin(request):
+    if not _check_rate_limit(_get_client_ip(request), "admin_recordings", max_requests=20, window_seconds=60):
+        return Response(content="Rate limit exceeded", status_code=429)
+    sig = request.query_params.get("sig", "")
+    exp = request.query_params.get("exp", "")
+    if not (_is_authorized_admin(request) or _verify_resource_token("recordings:latest", sig, exp)):
         return Response(content="Forbidden", status_code=403)
     tw_sid = os.getenv("TWILIO_ACCOUNT_SID")
     tw_token = os.getenv("TWILIO_AUTH_TOKEN")
     base_url = _get_base_url(request)
-    
+
     recs_data = []
+    seen_sids = set()
+    for r in store_get_recordings(limit=10):
+        rsid = r.get("recording_sid", "")
+        if rsid and rsid not in seen_sids:
+            seen_sids.add(rsid)
+            recs_data.append({
+                "sid": rsid,
+                "date": str(r.get("created_at", ""))[:19],
+                "duration": r.get("duration", "0"),
+                "channels": r.get("channels", "2"),
+                "status": r.get("status", "completed"),
+                "stream_url": _build_signed_url(base_url, f"/voice/recording/{rsid}.mp3", f"recording:{rsid}", ttl_seconds=86400),
+            })
     if tw_sid and tw_token:
         try:
             from twilio.rest import Client as TwilioClient
             tw_cli = TwilioClient(tw_sid, tw_token)
             recs = tw_cli.recordings.list(limit=10)
             for r in recs:
-                recs_data.append({
-                    "sid": r.sid,
-                    "date": str(r.date_created)[:19],
-                    "duration": r.duration,
-                    "channels": r.channels,
-                    "status": r.status,
-                    "stream_url": f"{base_url}/voice/recording/{r.sid}.mp3"
-                })
+                if r.sid not in seen_sids:
+                    seen_sids.add(r.sid)
+                    recs_data.append({
+                        "sid": r.sid,
+                        "date": str(r.date_created)[:19],
+                        "duration": r.duration,
+                        "channels": r.channels,
+                        "status": r.status,
+                        "stream_url": _build_signed_url(base_url, f"/voice/recording/{r.sid}.mp3", f"recording:{r.sid}", ttl_seconds=86400),
+                    })
         except Exception as e:
             logger.error(f"Error listando grabaciones Twilio: {e}")
 
@@ -2602,13 +2877,14 @@ async def incoming_call_ws(request: Request):
     from_num = ""
     try:
         form_data = await request.form() if request.method == "POST" else {}
+        if request.method == "POST" and not _verify_twilio_signature(request, dict(form_data)):
+            return Response(content="Forbidden", status_code=403)
         call_sid = form_data.get("CallSid") or request.query_params.get("CallSid")
         from_num = form_data.get("From") or request.query_params.get("From") or ""
         if call_sid:
             base_url = _get_base_url(request)
-            import threading
             threading.Thread(target=_start_call_recording_bg, args=(call_sid, base_url), daemon=True).start()
-            store_log_call_event(call_sid, from_num, "incoming", "en", "Call answered at /incoming-call")
+            _log_call_event_dual(call_sid, from_num, "incoming", "en", "Call answered at /incoming-call")
     except Exception as e:
         logger.warning(f"Aviso captura CallSid: {e}")
 
@@ -2643,13 +2919,14 @@ async def voice_incoming_direct(request: Request):
     from_num = ""
     try:
         form_data = await request.form() if request.method == "POST" else {}
+        if request.method == "POST" and not _verify_twilio_signature(request, dict(form_data)):
+            return Response(content="Forbidden", status_code=403)
         call_sid = form_data.get("CallSid") or request.query_params.get("CallSid")
         from_num = form_data.get("From") or request.query_params.get("From") or ""
         if call_sid:
             base_url = _get_base_url(request)
-            import threading
             threading.Thread(target=_start_call_recording_bg, args=(call_sid, base_url), daemon=True).start()
-            store_log_call_event(call_sid, from_num, "incoming", "en", "Call answered at /voice/incoming")
+            _log_call_event_dual(call_sid, from_num, "incoming", "en", "Call answered at /voice/incoming")
     except Exception as e:
         logger.warning(f"Aviso captura CallSid: {e}")
 
@@ -2680,10 +2957,12 @@ async def voice_incoming_direct(request: Request):
 @app.api_route("/voice/process-turn", methods=["GET", "POST"])
 async def voice_process_turn(request: Request):
     """Motor de voz telefonico conversacional con cadencia humana natural"""
-    form_data = await request.form()
-    speech_result = form_data.get("SpeechResult", "").strip()
-    call_sid = form_data.get("CallSid", "unknown_call")
-    from_number = form_data.get("From", "unknown_caller")
+    form_data = await request.form() if request.method == "POST" else {}
+    if request.method == "POST" and not _verify_twilio_signature(request, dict(form_data)):
+        return Response(content="Forbidden", status_code=403)
+    speech_result = str(form_data.get("SpeechResult") or "").strip()
+    call_sid = str(form_data.get("CallSid") or request.query_params.get("CallSid") or "unknown_call")
+    from_number = str(form_data.get("From") or request.query_params.get("From") or "unknown_caller")
     retry = request.query_params.get("retry", "0")
     
     response = VoiceResponse()
@@ -2715,13 +2994,16 @@ async def voice_process_turn(request: Request):
             prev_msgs = [m for m in text_sessions.get(sess_key, []) if m.get("role") == "user"]
             if prev_msgs:
                 summary_txt = "\n".join(f"Caller: {m.get('content','')}" for m in prev_msgs)
-                store_log_call_event(call_sid, from_number, "partial_lead_hangup", current_lang, summary_txt[:500])
-                import threading
+                _log_call_event_dual(call_sid, from_number, "partial_lead_hangup", current_lang, summary_txt[:500])
                 threading.Thread(
                     target=_send_partial_lead_email,
                     args=(call_sid, from_number, current_lang, summary_txt),
                     daemon=True,
                 ).start()
+                _send_urgent_owner_alert(
+                    f"[LEAD PARCIAL VOZ] {from_number}",
+                    f"Call SID: {call_sid}\nIdioma: {current_lang}\nResumen:\n{summary_txt[:600]}",
+                )
                 text_sessions.pop(sess_key, None)
             goodbye_text = GOODBYE_PROMPTS.get(current_lang, GOODBYE_PROMPTS["en"])
             response.play(f"{base_url}/voice/tts?text={urllib.parse.quote(goodbye_text)}&lang={current_lang}")
@@ -2762,7 +3044,7 @@ async def voice_process_turn(request: Request):
         "agencia de marketing", "posicionamiento", "venta de leads", "prestamo comercial"
     ]
     if any(sk in speech_lower or sk in speech_clean_accents for sk in spam_keywords):
-        store_log_call_event(call_sid, from_number, "spam_blocked", lang, speech_result)
+        _log_call_event_dual(call_sid, from_number, "spam_blocked", lang, speech_result)
         decline_text = (
             "No estamos interesados, muchas gracias por llamar."
             if lang == "es"
@@ -2805,11 +3087,15 @@ async def voice_process_turn(request: Request):
         "التحدث مع موظف", "التحدث مع إنسان", "فني", "المشرف"
     ]
 
-    # 3C. Peticiones genericas de "hablar con el dueno / CEO / Alex" requieren filtrado previo en Turno 1
+    # 3C. Peticiones genericas de "hablar con el dueno / manager / encargado / CEO / Alex Espinosa"
     owner_triggers = [
         "hablar con alex", "comunicame con alex", "transferir con alex", "pasar a alex",
-        "alex el dueno", "alex el ceo", "con el dueno alex", "con el senor alex",
+        "alex espinosa", "espinosa", "alex el dueno", "alex el ceo", "con el dueno alex", "con el senor alex",
         "hablar con el dueno", "comunicame con el dueno", "hablar con el ceo", "comunicame con el ceo",
+        "manager", "manager general", "general manager", "gerente", "gerente general",
+        "encargado", "el encargado", "hablar con el manager", "hablar con el encargado", "hablar con el gerente",
+        "con el manager", "con el encargado", "con el gerente",
+        "speak to the manager", "talk to the manager", "speak with the manager",
         "talk to the owner", "speak to the owner", "talk to alex", "speak to alex", "talk to ceo",
         "找老板", "may-ari", "propriétaire", "falar com o dono", "inhaber"
     ]
@@ -2819,23 +3105,32 @@ async def voice_process_turn(request: Request):
 
     is_direct_transfer = any(t in speech_lower or t in speech_clean_accents for t in direct_transfer_triggers)
     is_owner_request = any(t in speech_lower or t in speech_clean_accents for t in owner_triggers)
+    has_plumbing_or_commercial_cue = bool(
+        re.search(
+            r"\b(fuga|leak|pipe|tubo|tuber[ií]a|drain|drenaje|water\s*heater|calentador|gas|flood|inundaci[oó]n|plumb|plomer[ií]a|commercial|comercial|contractor|contratista|emergenc|bid|estimate|cotiz)\b",
+            speech_clean_accents,
+        )
+    )
 
-    if is_direct_transfer or (is_owner_request and prev_user_turns >= 1):
-        store_log_call_event(call_sid, from_number, "transfer_human", lang, speech_result)
+    if is_direct_transfer or (is_owner_request and (prev_user_turns >= 1 or has_plumbing_or_commercial_cue)):
+        _log_call_event_dual(call_sid, from_number, "transfer_human", lang, speech_result)
         transfer_text = TRANSFER_PROMPTS.get(lang, TRANSFER_PROMPTS["en"])
         import urllib.parse
         response.play(f"{base_url}/voice/tts?text={urllib.parse.quote(transfer_text)}&lang={lang}")
-        dial = Dial()
-        dial.number("+16692342444")
+        dial = Dial(
+            timeout=20,
+            action=f"{base_url}/voice/transfer-status?lang={lang}&from_num={urllib.parse.quote(from_number)}",
+            method="POST",
+        )
+        dial.number(HUMAN_DISPATCH_NUMBER)
         response.append(dial)
         return Response(content=str(response), media_type="application/xml")
 
     # 4. Procesar respuesta conversacional con Sofia Lin en el idioma detectado (con Caller ID de Twilio)
-    store_log_call_event(call_sid, from_number, "turn", lang, speech_result)
+    _log_call_event_dual(call_sid, from_number, "turn", lang, speech_result)
     bot_reply = sofia_text_chat(speech_result, user_id=user_session_id, lang=lang, caller_phone=from_number)
 
     # 5. Adaptacion a cadencia hablada natural para llamadas telefonicas
-    import re
     is_booking_confirmed = "[ORDEN]" in bot_reply or ("MP-" in bot_reply and ("confirmad" in bot_reply.lower() or "ticket" in bot_reply.lower() or "codigo" in bot_reply.lower()))
     if is_booking_confirmed:
         code_match = re.search(r'MP-\w+', bot_reply)
@@ -2856,7 +3151,59 @@ async def voice_process_turn(request: Request):
         # Conversacion telefonica fluida: sanitizar speech eliminando emojis, simbolos, markdown y corchetes
         clean_speech = sanitize_text_for_speech(bot_reply, lang=lang)
 
-    # 6. Responder y encadenar siguiente turno conversacional con ElevenLabs audio
+    # 6. Cierre limpio sin Gather si la cita fue confirmada, o siguiente turno conversacional
+    import urllib.parse
+    audio_param = urllib.parse.quote(clean_speech)
+    tts_url = f"{base_url}/voice/tts?text={audio_param}&lang={lang}"
+    if is_booking_confirmed:
+        response.play(tts_url)
+        response.hangup()
+    else:
+        gather_lang = TWILIO_SPEECH_LANG_MAP.get(lang, "en-US")
+        gather = Gather(
+            input="speech",
+            action=f"{base_url}/voice/process-turn",
+            method="POST",
+            language=gather_lang,
+            speech_timeout="auto",
+            barge_in=True,
+            timeout=5
+        )
+        gather.play(tts_url)
+        response.append(gather)
+        response.redirect(f"{base_url}/voice/process-turn?retry=1")
+    return Response(content=str(response), media_type="application/xml")
+
+
+@app.api_route("/voice/transfer-status", methods=["GET", "POST"])
+async def voice_transfer_status(request: Request):
+    """Callback de resultado de <Dial>: retoma al cliente si nadie contesto y alerta al owner."""
+    form_data = await request.form() if request.method == "POST" else request.query_params
+    if request.method == "POST" and not _verify_twilio_signature(request, dict(form_data)):
+        return Response(content="Forbidden", status_code=403)
+    dial_status = str(form_data.get("DialCallStatus") or "").lower()
+    call_sid = str(form_data.get("CallSid") or "unknown_call")
+    from_number = str(request.query_params.get("from_num") or form_data.get("From") or "unknown_caller")
+    lang = str(request.query_params.get("lang") or voice_call_languages.get(call_sid, "en"))
+    base_url = _get_base_url(request)
+
+    response = VoiceResponse()
+    if dial_status == "completed":
+        _log_call_event_dual(call_sid, from_number, "transfer_completed", lang, f"DialCallStatus={dial_status}")
+        text_sessions.pop(f"phone_{call_sid}", None)
+        response.hangup()
+        return Response(content=str(response), media_type="application/xml")
+
+    _log_call_event_dual(call_sid, from_number, "transfer_missed", lang, f"DialCallStatus={dial_status or 'no-answer'}")
+    _send_urgent_owner_alert(
+        f"[TRANSFERENCIA NO CONTESTADA] {from_number}",
+        f"Call SID: {call_sid}\nEstado Dial: {dial_status or 'no-answer'}\nSofia retomo la llamada para capturar datos.",
+    )
+    fallback_msg = (
+        "Nuestro despachador en turno esta atendiendo otra linea en este momento. Con mucho gusto tomo su nombre, direccion y problema para devolverle la llamada de inmediato. Cual es su direccion y problema?"
+        if lang == "es"
+        else "Our on-duty dispatcher is currently on another line. I would be glad to take your name, service address, and issue so they can call you right back. What is your address and plumbing issue?"
+    )
     gather_lang = TWILIO_SPEECH_LANG_MAP.get(lang, "en-US")
     gather = Gather(
         input="speech",
@@ -2865,18 +3212,51 @@ async def voice_process_turn(request: Request):
         language=gather_lang,
         speech_timeout="auto",
         barge_in=True,
-        timeout=5
+        timeout=6,
     )
-    import urllib.parse
-    audio_param = urllib.parse.quote(clean_speech)
-    tts_url = f"{base_url}/voice/tts?text={audio_param}&lang={lang}"
-    gather.play(tts_url)
+    gather.play(f"{base_url}/voice/tts?text={quote(fallback_msg)}&lang={lang}")
     response.append(gather)
-    if is_booking_confirmed:
-        response.hangup()
-    else:
-        response.redirect(f"{base_url}/voice/process-turn?retry=1")
+    response.redirect(f"{base_url}/voice/process-turn?retry=1")
     return Response(content=str(response), media_type="application/xml")
+
+
+@app.api_route("/voice/call-status", methods=["GET", "POST"])
+async def voice_call_status(request: Request):
+    """StatusCallback de Twilio al finalizar llamada: registra duracion y detecta cuelgues con lead parcial."""
+    form_data = await request.form() if request.method == "POST" else request.query_params
+    if request.method == "POST" and not _verify_twilio_signature(request, dict(form_data)):
+        return Response(content="Forbidden", status_code=403)
+    call_sid = str(form_data.get("CallSid") or "")
+    from_number = str(form_data.get("From") or "unknown_caller")
+    call_status = str(form_data.get("CallStatus") or "completed").lower()
+    duration = str(form_data.get("CallDuration") or "0")
+    lang = voice_call_languages.get(call_sid, "en")
+
+    if call_sid:
+        _log_call_event_dual(
+            call_sid,
+            from_number,
+            "call_completed",
+            lang,
+            f"status={call_status};duration={duration}s",
+        )
+        sess_key = f"phone_{call_sid}"
+        prev_msgs = [m for m in text_sessions.get(sess_key, []) if m.get("role") == "user"]
+        if prev_msgs:
+            summary_txt = "\n".join(f"Caller: {m.get('content', '')}" for m in prev_msgs)
+            _log_call_event_dual(call_sid, from_number, "partial_lead_hangup", lang, summary_txt[:500])
+            threading.Thread(
+                target=_send_partial_lead_email,
+                args=(call_sid, from_number, lang, summary_txt),
+                daemon=True,
+            ).start()
+            _send_urgent_owner_alert(
+                f"[LEAD PARCIAL CUELGUE] {from_number}",
+                f"Call SID: {call_sid}\nDuracion: {duration}s\nResumen:\n{summary_txt[:600]}",
+            )
+            text_sessions.pop(sess_key, None)
+
+    return {"status": "ok", "call_sid": call_sid, "call_status": call_status}
 
 @app.websocket("/ws/twilio")
 async def twilio_ws(websocket: WebSocket):
@@ -2910,6 +3290,8 @@ async def inject_whatsapp(request: Request):
     from fastapi.responses import Response as FResponse
     try:
         form_data = await request.form()
+        if not _verify_twilio_signature(request, dict(form_data)):
+            return FResponse(content="Forbidden", status_code=403)
         sender  = form_data.get("From", "")
         content = form_data.get("Body", "").strip()
         logger.info(f"WhatsApp msg from {sender}: {content}")
@@ -2994,6 +3376,10 @@ def _mp_sanitize(val, max_len: int = 2500) -> str:
 @app.post("/dispatchTelegramNotification")
 async def mp_dispatch_telegram_notification(request: Request):
     try:
+        if not _check_rate_limit(_get_client_ip(request), "dispatch_tg", max_requests=10, window_seconds=60):
+            return _MPJSONResponse({"error": "Rate limit exceeded"}, status_code=429)
+        if not _is_authorized_web_or_admin(request):
+            return _MPJSONResponse({"error": "Forbidden"}, status_code=403)
         body = await request.json()
         clean_text = _mp_sanitize(body.get("text", ""), 3500)
         event_type = _mp_sanitize(body.get("eventType", "notification"), 64)
@@ -3234,3 +3620,112 @@ async def mp_create_billing_portal_session(request: Request):
     except Exception as e:
         logger.error(f"[createBillingPortalSession] Error: {e}")
         return _MPJSONResponse({"error": str(e)}, status_code=500)
+
+
+# ==============================================================================
+# FASE 3: INFORMES PERIODICOS (DIARIO / SEMANAL) Y PANEL EJECUTIVO UNIFICADO
+# ==============================================================================
+@app.get("/api/reports/summary")
+def api_reports_summary(request: Request, period: str = "daily"):
+    from fastapi.responses import JSONResponse
+    if not _check_rate_limit(_get_client_ip(request), "reports_summary", max_requests=20, window_seconds=60):
+        return JSONResponse({"error": "Rate limit exceeded"}, status_code=429)
+    if not _is_authorized_admin(request):
+        return JSONResponse({"error": "Forbidden"}, status_code=403)
+    base_url = _get_base_url(request)
+    dash_url = _build_signed_url(base_url, "/admin/dashboard", "dashboard:admin", ttl_seconds=86400)
+    rec_url = _build_signed_url(base_url, "/voice/recordings/latest", "recordings:latest", ttl_seconds=86400)
+    return build_kpi_report(period=period, dashboard_url=dash_url, recordings_url=rec_url)
+
+
+@app.post("/api/reports/dispatch")
+async def api_reports_dispatch(request: Request, period: str = "daily"):
+    from fastapi.responses import JSONResponse
+    if not _check_rate_limit(_get_client_ip(request), "reports_dispatch", max_requests=10, window_seconds=60):
+        return JSONResponse({"error": "Rate limit exceeded"}, status_code=429)
+    if not _is_authorized_admin(request):
+        return JSONResponse({"error": "Forbidden"}, status_code=403)
+
+    base_url = _get_base_url(request)
+    dash_url = _build_signed_url(base_url, "/admin/dashboard", "dashboard:admin", ttl_seconds=604800)
+    rec_url = _build_signed_url(base_url, "/voice/recordings/latest", "recordings:latest", ttl_seconds=604800)
+    rep = build_kpi_report(period=period, dashboard_url=dash_url, recordings_url=rec_url)
+
+    tg_ok = False
+    tg_chat = (os.getenv("TELEGRAM_OWNER_ID") or "").strip() or str(OWNER_ID)
+    if (os.getenv("TELEGRAM_BOT_TOKEN") or TELEGRAM_TOKEN or "").strip() and tg_chat:
+        tg_ok = await send_telegram_message(int(tg_chat), rep["telegram_text"])
+
+    owner_email = (os.getenv("EMAIL_USER") or "moralesplumbing026@gmail.com").strip()
+    email_ok = _send_email_universal(
+        owner_email,
+        rep["email_subject"],
+        text_body=rep["email_text"],
+        html_body=rep["email_html"],
+    )
+
+    return {
+        "status": "ok",
+        "period": rep["period"],
+        "telegram_sent": tg_ok,
+        "email_sent": email_ok,
+        "metrics": rep["metrics"],
+    }
+
+
+@app.get("/admin/dashboard")
+def admin_executive_dashboard(request: Request):
+    from fastapi.responses import HTMLResponse, Response
+    if not _check_rate_limit(_get_client_ip(request), "admin_dashboard", max_requests=20, window_seconds=60):
+        return Response(content="Rate limit exceeded", status_code=429)
+    sig = request.query_params.get("sig", "")
+    exp = request.query_params.get("exp", "")
+    if not (_is_authorized_admin(request) or _verify_resource_token("dashboard:admin", sig, exp)):
+        return Response(content="Forbidden", status_code=403)
+
+    base_url = _get_base_url(request)
+    metrics_24h = store_get_period_metrics(days=1)
+    metrics_7d = store_get_period_metrics(days=7)
+    appointments = store_list_appointments(limit=50, legacy_json_path=APPOINTMENTS_FILE)
+    call_events = store_get_call_events(limit=80)
+    messages = store_get_messages(limit=80)
+
+    local_recs = store_get_recordings(limit=30)
+    seen_sids = {r.get("recording_sid") for r in local_recs if r.get("recording_sid")}
+    recordings = list(local_recs)
+    tw_sid = os.getenv("TWILIO_ACCOUNT_SID")
+    tw_token = os.getenv("TWILIO_AUTH_TOKEN")
+    if tw_sid and tw_token and "TEST" not in tw_sid:
+        try:
+            from twilio.rest import Client as TwilioClient
+            tw_cli = TwilioClient(tw_sid, tw_token)
+            for r in tw_cli.recordings.list(limit=15):
+                if r.sid not in seen_sids:
+                    recordings.append({
+                        "recording_sid": r.sid,
+                        "call_sid": getattr(r, "call_sid", ""),
+                        "created_at": str(r.date_created)[:19],
+                        "duration": r.duration,
+                    })
+        except Exception as e:
+            logger.warning(f"Aviso listando grabaciones Twilio en dashboard: {e}")
+
+    partial_leads = [
+        ev for ev in call_events
+        if ev.get("event_type") in ("partial_lead_hangup", "transfer_missed", "emergency_p0")
+    ]
+
+    def _sign_rec(sid: str) -> str:
+        return _build_signed_url(base_url, f"/voice/recording/{sid}.mp3", f"recording:{sid}", ttl_seconds=86400)
+
+    html_doc = render_executive_dashboard(
+        metrics_24h=metrics_24h,
+        metrics_7d=metrics_7d,
+        appointments=appointments,
+        call_events=call_events,
+        recordings=recordings,
+        messages=messages,
+        partial_leads=partial_leads,
+        sign_recording_url_fn=_sign_rec,
+    )
+    return HTMLResponse(content=html_doc)
