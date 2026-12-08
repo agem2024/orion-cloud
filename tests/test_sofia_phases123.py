@@ -160,10 +160,10 @@ def test_transfer_resilience_and_missed_alert(monkeypatch):
     monkeypatch.setattr(main, "_send_urgent_owner_alert", lambda title, details: alerts.append((title, details)))
 
     client = TestClient(main.app)
-    # 1. Request human transfer
+    # 1. Request human transfer with plumbing context
     r1 = client.post(
         "/voice/process-turn",
-        data={"CallSid": "CA_TR_01", "From": "+14085550155", "SpeechResult": "Transfer me to a human dispatcher"},
+        data={"CallSid": "CA_TR_01", "From": "+14085550155", "SpeechResult": "I have a water leak, transfer me to a human dispatcher"},
     )
     assert r1.status_code == 200
     assert "<Dial" in r1.text
@@ -310,14 +310,14 @@ def test_manager_owner_transfer_and_no_false_partial_lead(monkeypatch):
     assert r1.status_code == 200
     assert "phone_CA_MGR_01" in main.text_sessions
 
-    # Turn 2: asks for manager general / encargado / dueno / Alex Espinosa -> triggers <Dial>
+    # Turn 2: asks for manager general / encargado / dueno / Alex Espinosa after stating plumbing issue -> triggers <Dial>
     for phrase in (
         "Pasame con el manager general por favor",
         "Quiero hablar con el encargado",
         "Comuniqueme con el dueno Alex Espinosa",
     ):
         call_id = f"CA_MGR_{abs(hash(phrase)) % 10000}"
-        main.text_sessions[f"phone_{call_id}"] = [{"role": "user", "content": "Consulta previa"}]
+        main.text_sessions[f"phone_{call_id}"] = [{"role": "user", "content": "Tengo una fuga de agua en mi casa"}]
         r2 = client.post(
             "/voice/process-turn",
             data={"CallSid": call_id, "From": "+14085550199", "SpeechResult": phrase},
@@ -342,3 +342,59 @@ def test_manager_owner_transfer_and_no_false_partial_lead(monkeypatch):
     events = [ev["event_type"] for ev in local_store.get_recent_call_events(limit=10)]
     assert "transfer_completed" in events
     assert "partial_lead_hangup" not in events
+
+
+def test_anti_bypass_transfer_screening_and_expanded_spam(monkeypatch):
+    main._TRANSFER_SCREEN_ATTEMPTS.clear()
+    client = TestClient(main.app)
+
+    # 1. Unqualified "transfer to human / owner / representative" must NOT <Dial>
+    for idx, phrase in enumerate((
+        "Transfiere al dueno",
+        "Transfer me to a human",
+        "Representative",
+        "Speak to Alex",
+    )):
+        sid = f"CA_BYPASS_{idx}"
+        r = client.post(
+            "/voice/process-turn",
+            data={"CallSid": sid, "From": "+14085550111", "SpeechResult": phrase},
+        )
+        assert r.status_code == 200
+        assert "<Dial" not in r.text
+        assert "<Gather" in r.text
+
+    # 2. 3rd repeated unqualified transfer attempt -> polite rejection + <Hangup>
+    for attempt in range(2):
+        r_rep = client.post(
+            "/voice/process-turn",
+            data={"CallSid": "CA_BYPASS_0", "From": "+14085550111", "SpeechResult": "Solo pasame con un humano"},
+        )
+        assert r_rep.status_code == 200
+        assert "<Dial" not in r_rep.text
+        if attempt == 0:
+            assert "<Gather" in r_rep.text
+        else:
+            assert "<Hangup" in r_rep.text
+
+    # 3. Caller who gives plumbing context or P0 emergency DOES get transferred
+    r_ok = client.post(
+        "/voice/process-turn",
+        data={"CallSid": "CA_QUAL_01", "From": "+14085550112", "SpeechResult": "I smell gas, talk to the owner"},
+    )
+    assert r_ok.status_code == 200
+    assert "<Dial" in r_ok.text
+
+    # 4. Expanded B2B/robocall spam phrases -> immediate <Hangup>
+    for idx, spam_phrase in enumerate((
+        "We are calling to verify your Google Business Profile listing",
+        "Your vehicle extended warranty is expiring",
+        "Press 1 to speak with an account manager about merchant services",
+    )):
+        r_spam = client.post(
+            "/voice/process-turn",
+            data={"CallSid": f"CA_SPAM_{idx}", "From": "+14085550113", "SpeechResult": spam_phrase},
+        )
+        assert r_spam.status_code == 200
+        assert "<Dial" not in r_spam.text
+        assert "<Hangup" in r_spam.text

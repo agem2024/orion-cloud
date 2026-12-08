@@ -23,6 +23,7 @@ Thumbs.db
 # Temporary Backups & Audio Tests
 *_BACKUP_*
 *.mp3
+tts_cache/
 *.db
 *.sqlite
 *.sqlite3

@@ -59,6 +59,7 @@ else:
 # ============ MEMORIA DE SESION DE VOZ Y TTL ============
 call_sessions = {}
 session_last_seen: dict = {}
+_TRANSFER_SCREEN_ATTEMPTS: dict = {}
 SESSION_TTL_SECONDS = 3600
 
 # Saludo inicial oficial agil (Legal CPC § 632 + CSLB Lic. C-36 #1156542 + Multilingue)
@@ -87,8 +88,10 @@ def _cleanup_stale_sessions() -> None:
         text_sessions.pop(sid, None)
         call_sessions.pop(sid, None)
         if sid.startswith("phone_"):
+            _TRANSFER_SCREEN_ATTEMPTS.pop(sid[6:], None)
             voice_call_languages.pop(sid[6:], None)
         else:
+            _TRANSFER_SCREEN_ATTEMPTS.pop(sid, None)
             voice_call_languages.pop(sid, None)
 
 
@@ -1299,11 +1302,12 @@ async def api_tts(request: Request):
         return Response(content=b"", media_type="audio/mpeg")
 
 _TTS_CACHE = {}
+_TTS_DISK_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data_layer", "tts_cache")
 
 @app.get("/voice/tts")
 @app.get("/api/tts")
 async def api_tts_get(request: Request, text: str = "", lang: str = "en"):
-    """GET endpoint para reproduccion directa de audio sintetizado con cache inteligente"""
+    """GET endpoint para reproduccion directa de audio sintetizado con cache inteligente (RAM + disco)"""
     from fastapi.responses import Response
     if not _check_rate_limit(_get_client_ip(request), "tts_get", max_requests=40, window_seconds=60):
         return Response(content=b"", status_code=429, media_type="audio/mpeg")
@@ -1324,12 +1328,37 @@ async def api_tts_get(request: Request, text: str = "", lang: str = "en"):
             }
         )
 
+    disk_path = os.path.join(_TTS_DISK_CACHE_DIR, f"{clean_key}.mp3")
+    if os.path.isfile(disk_path):
+        try:
+            with open(disk_path, "rb") as f:
+                cached_bytes = f.read()
+            if cached_bytes:
+                _TTS_CACHE[clean_key] = cached_bytes
+                return Response(
+                    content=cached_bytes,
+                    media_type="audio/mpeg",
+                    headers={
+                        "Content-Length": str(len(cached_bytes)),
+                        "Accept-Ranges": "none",
+                        "Cache-Control": "public, max-age=86400"
+                    }
+                )
+        except Exception:
+            pass
+
     try:
         audio_bytes = await get_tts_audio(clean_text, lang)
         if audio_bytes:
             if len(_TTS_CACHE) > 300:
                 _TTS_CACHE.pop(next(iter(_TTS_CACHE)))
             _TTS_CACHE[clean_key] = audio_bytes
+            try:
+                os.makedirs(_TTS_DISK_CACHE_DIR, exist_ok=True)
+                with open(disk_path, "wb") as f:
+                    f.write(audio_bytes)
+            except Exception:
+                pass
             headers = {
                 "Content-Length": str(len(audio_bytes)),
                 "Accept-Ranges": "none",
@@ -2961,19 +2990,28 @@ async def voice_process_turn(request: Request):
 
     # 3. Filtro Anti-Spam / Telemarketing y Transferencia Inteligente a Despachador Humano
     import unicodedata
-    speech_clean_accents = ''.join(
-        c for c in unicodedata.normalize('NFD', speech_result.lower())
-        if unicodedata.category(c) != 'Mn'
-    )
-    speech_lower = speech_result.lower()
+    def _strip_accents(val: str) -> str:
+        return ''.join(
+            c for c in unicodedata.normalize('NFD', (val or '').lower())
+            if unicodedata.category(c) != 'Mn'
+        )
 
-    # 3A. Bloqueo inmediato de telemarketing, ventas de leads (Angi/SEO/seguros) y spam
+    speech_lower = speech_result.lower()
+    speech_clean_accents = _strip_accents(speech_result)
+
+    # 3A. Bloqueo inmediato de telemarketing, ventas de leads (Angi/SEO/seguros), robocalls y spam
     spam_keywords = [
         "angi", "angie's list", "angies list", "homeadvisor", "yelp ads", "seo", "google ranking",
+        "google business", "google listing", "verify your listing", "business profile", "free audit",
         "first page", "marketing agency", "digital marketing", "web design", "business loan",
-        "merchant cash", "unanswered demand", "take on more demand", "lead generation",
-        "buy leads", "selling leads", "insurance quote", "payroll services", "telemarketing",
-        "agencia de marketing", "posicionamiento", "venta de leads", "prestamo comercial"
+        "merchant cash", "merchant services", "credit card processing", "working capital", "business funding",
+        "unanswered demand", "take on more demand", "lead generation", "buy leads", "selling leads",
+        "insurance quote", "payroll services", "telemarketing", "extended warranty", "warranty",
+        "recruiting", "staffing agency", "solar panel", "duct cleaning", "account manager",
+        "press 1", "press one", "important message regarding",
+        "agencia de marketing", "posicionamiento", "venta de leads", "prestamo comercial",
+        "perfil de google", "verificar su negocio", "garantia extendida", "procesamiento de tarjetas",
+        "reclutamiento", "presione 1", "mensaje importante"
     ]
     if any(sk in speech_lower or sk in speech_clean_accents for sk in spam_keywords):
         _log_call_event_dual(call_sid, from_number, "spam_blocked", lang, speech_result)
@@ -2987,80 +3025,144 @@ async def voice_process_turn(request: Request):
         response.hangup()
         return Response(content=str(response), media_type="application/xml")
 
-    # 3B. Transferencia directa a despacho/tecnico/emergencia (sin bloquear clientes reales)
+    # 3B. Transferencia directa a despacho/tecnico/emergencia (requiere calificacion o emergencia P0)
     direct_transfer_triggers = [
-        # Español
+        # Espanol
         "hablar con un tecnico", "comunicame con un tecnico", "tecnico en vivo", "plomero en vivo",
         "hablar con el supervisor", "comunicame con el supervisor", "con el supervisor",
         "hablar con el despachador", "comunicame con el despachador", "despachador humano",
         "hablar con una persona", "hablar con un humano", "pasar a un humano", "atencion humana",
-        "hablar con alguien", "comunicame con alguien", "operador en vivo", "transferirme", "transferir",
-        # Inglés
+        "hablar con alguien", "comunicame con alguien", "operador en vivo", "transferirme",
+        "transfiere a un humano", "transferir a un humano", "pasame con un humano",
+        # Ingles
         "speak to a human", "talk to a person", "talk to human", "speak with a human",
         "transfer me to a human", "transfer to a human", "human dispatcher", "transfer to dispatcher",
         "speak with a technician", "talk to a technician", "speak to supervisor", "talk to supervisor",
-        "transfer to supervisor", "live agent", "representative", "live operator", "live person",
-        "real person", "dispatcher", "transfer me",
-        # Chino (Mandarín/Cantonés)
+        "transfer to supervisor", "live agent", "live operator", "live person",
+        "real person", "transfer me",
+        # Chino (Mandarin/Cantones)
         "转人工", "人工客服", "找主管", "跟技术员说话", "找人接电话",
         # Vietnamita
         "gặp người thật", "nhân viên hỗ trợ", "nói chuyện với quản lý", "kỹ thuật viên", "chuyển máy",
         # Tagalog
         "makausap ang tao", "tagapamahala", "mekaniko",
-        # Francés
+        # Frances
         "parler à un humain", "agent en direct", "technicien", "responsable",
-        # Portugués
+        # Portugues
         "falar com um humano", "atendente humano", "falar com tecnico",
-        # Alemán
+        # Aleman
         "mit einem menschen sprechen", "live-agent", "techniker sprechen",
         # Ruso
         "поговорить с человеком", "живой оператор", "техник", "начальник", "перевести звонок",
-        # Árabe
+        # Arabe
         "التحدث مع موظف", "التحدث مع إنسان", "فني", "المشرف"
     ]
 
     # 3C. Peticiones genericas de "hablar con el dueno / manager / encargado / CEO / Alex Espinosa"
     owner_triggers = [
         "hablar con alex", "comunicame con alex", "transferir con alex", "pasar a alex",
-        "alex espinosa", "espinosa", "alex el dueno", "alex el ceo", "con el dueno alex", "con el senor alex",
-        "hablar con el dueno", "comunicame con el dueno", "hablar con el ceo", "comunicame con el ceo",
-        "manager", "manager general", "general manager", "gerente", "gerente general",
-        "encargado", "el encargado", "hablar con el manager", "hablar con el encargado", "hablar con el gerente",
+        "alex espinosa", "alex el dueno", "alex el ceo", "con el dueno alex", "con el senor alex",
+        "hablar con el dueno", "comunicame con el dueno", "transfiere al dueno", "transferir al dueno",
+        "pasar con el dueno", "pasame con el dueno", "hablar con el ceo", "comunicame con el ceo",
+        "manager general", "general manager", "gerente general",
+        "hablar con el manager", "hablar con el encargado", "hablar con el gerente",
         "con el manager", "con el encargado", "con el gerente",
+        "pasame con el manager", "quiero hablar con el encargado",
         "speak to the manager", "talk to the manager", "speak with the manager",
-        "talk to the owner", "speak to the owner", "talk to alex", "speak to alex", "talk to ceo",
+        "talk to the owner", "speak to the owner", "transfer to the owner",
+        "talk to alex", "speak to alex", "talk to ceo",
         "找老板", "may-ari", "propriétaire", "falar com o dono", "inhaber"
     ]
 
     user_session_id = f"phone_{call_sid}"
-    prev_user_turns = len([m for m in text_sessions.get(user_session_id, []) if m.get("role") == "user"])
+    prev_user_text = " ".join(
+        str(m.get("content") or "")
+        for m in text_sessions.get(user_session_id, [])
+        if m.get("role") == "user"
+    )
+    combined_clean = _strip_accents(f"{prev_user_text} {speech_result}")
 
-    is_direct_transfer = any(t in speech_lower or t in speech_clean_accents for t in direct_transfer_triggers)
+    is_direct_transfer = (
+        any(t in speech_lower or t in speech_clean_accents for t in direct_transfer_triggers)
+        or bool(re.search(r"\b(representative|dispatcher)\b", speech_clean_accents))
+    )
     is_owner_request = any(t in speech_lower or t in speech_clean_accents for t in owner_triggers)
+
+    is_p0_emergency = bool(_CRITICAL_GAS_RE.search(combined_clean) or _CRITICAL_FLOOD_RE.search(combined_clean))
     has_plumbing_or_commercial_cue = bool(
         re.search(
-            r"\b(fuga|leak|pipe|tubo|tuber[ií]a|drain|drenaje|water\s*heater|calentador|gas|flood|inundaci[oó]n|plumb|plomer[ií]a|commercial|comercial|contractor|contratista|emergenc|bid|estimate|cotiz)\b",
-            speech_clean_accents,
+            r"\b(fuga|leak|pipe|tubo|tuberia|drain|drenaje|water\s*heater|calentador|gas|flood|inundacion|"
+            r"plumb|plomero|plomeria|commercial|comercial|contractor|contratista|emergenc|bid|estimate|"
+            r"cotizacion|toilet|inodoro|bano|faucet|llave|sink|lavabo|sewer|alcantarilla|clog|tapado|"
+            r"boiler|tankless|repipe|backflow|hoa|property\s*manager|work\s*order|appointment|cita|"
+            r"inspection|inspeccion|valve|valvula|main\s*line|mp-[a-z0-9]+)\b",
+            combined_clean,
         )
     )
 
-    if is_direct_transfer or (is_owner_request and (prev_user_turns >= 1 or has_plumbing_or_commercial_cue)):
-        _log_call_event_dual(call_sid, from_number, "transfer_human", lang, speech_result)
-        transfer_text = TRANSFER_PROMPTS.get(lang, TRANSFER_PROMPTS["en"])
+    if is_direct_transfer or is_owner_request:
+        if is_p0_emergency or has_plumbing_or_commercial_cue:
+            _TRANSFER_SCREEN_ATTEMPTS.pop(call_sid, None)
+            _log_call_event_dual(call_sid, from_number, "transfer_human", lang, speech_result)
+            transfer_text = TRANSFER_PROMPTS.get(lang, TRANSFER_PROMPTS["en"])
+            import urllib.parse
+            response.play(f"{base_url}/voice/tts?text={urllib.parse.quote(transfer_text)}&lang={lang}")
+            dial_kwargs = {
+                "timeout": 20,
+                "action": f"{base_url}/voice/transfer-status?lang={lang}&from_num={urllib.parse.quote(from_number)}",
+                "method": "POST",
+            }
+            from_digits = re.sub(r"\D", "", str(from_number))[-10:]
+            disp_digits = re.sub(r"\D", "", str(HUMAN_DISPATCH_NUMBER))[-10:]
+            if from_digits and disp_digits and from_digits == disp_digits:
+                dial_kwargs["caller_id"] = (os.getenv("TWILIO_PHONE_NUMBER") or "+16692134422").strip()
+            dial = Dial(**dial_kwargs)
+            dial.number(HUMAN_DISPATCH_NUMBER)
+            response.append(dial)
+            return Response(content=str(response), media_type="application/xml")
+
+        # Screening anti-bypass: no transferir sin motivo de plomeria, comercial o emergencia P0
+        attempts = _TRANSFER_SCREEN_ATTEMPTS.get(call_sid, 0) + 1
+        _TRANSFER_SCREEN_ATTEMPTS[call_sid] = attempts
+        if len(_TRANSFER_SCREEN_ATTEMPTS) > 1000:
+            _TRANSFER_SCREEN_ATTEMPTS.clear()
+
         import urllib.parse
-        response.play(f"{base_url}/voice/tts?text={urllib.parse.quote(transfer_text)}&lang={lang}")
-        dial_kwargs = {
-            "timeout": 20,
-            "action": f"{base_url}/voice/transfer-status?lang={lang}&from_num={urllib.parse.quote(from_number)}",
-            "method": "POST",
-        }
-        from_digits = re.sub(r"\D", "", str(from_number))[-10:]
-        disp_digits = re.sub(r"\D", "", str(HUMAN_DISPATCH_NUMBER))[-10:]
-        if from_digits and disp_digits and from_digits == disp_digits:
-            dial_kwargs["caller_id"] = (os.getenv("TWILIO_PHONE_NUMBER") or "+16692134422").strip()
-        dial = Dial(**dial_kwargs)
-        dial.number(HUMAN_DISPATCH_NUMBER)
-        response.append(dial)
+        if attempts >= 3:
+            _TRANSFER_SCREEN_ATTEMPTS.pop(call_sid, None)
+            _log_call_event_dual(call_sid, from_number, "spam_blocked", lang, f"transfer_screening_rejected: {speech_result}")
+            reject_text = (
+                "Para transferirle a nuestra linea de despacho necesitamos confirmar un servicio de plomeria o proyecto comercial. "
+                "Si requiere atencion tecnica, por favor llame al 669 213 4422. Que tenga buen dia."
+                if lang == "es"
+                else "To transfer you to our dispatch line, we must first confirm a plumbing service or commercial project. "
+                "If you need a plumber, please call 669 213 4422. Have a good day."
+            )
+            response.play(f"{base_url}/voice/tts?text={urllib.parse.quote(reject_text)}&lang={lang}")
+            response.hangup()
+            return Response(content=str(response), media_type="application/xml")
+
+        _log_call_event_dual(call_sid, from_number, "transfer_screened", lang, speech_result)
+        screen_text = (
+            "Con mucho gusto le ayudo. Antes de transferirle con nuestro despachador o el encargado, "
+            "por favor digame brevemente cual es el problema de plomeria o el motivo de su llamada y su ciudad."
+            if lang == "es"
+            else "I would be glad to help. Before I transfer you to our dispatcher or manager, "
+            "could you please briefly share your plumbing issue or the reason for your call and your city?"
+        )
+        gather_lang = TWILIO_SPEECH_LANG_MAP.get(lang, "en-US")
+        gather = Gather(
+            input="speech",
+            action=f"{base_url}/voice/process-turn",
+            method="POST",
+            language=gather_lang,
+            speech_timeout="auto",
+            barge_in=True,
+            timeout=5,
+        )
+        gather.play(f"{base_url}/voice/tts?text={urllib.parse.quote(screen_text)}&lang={lang}")
+        response.append(gather)
+        response.redirect(f"{base_url}/voice/process-turn?retry=1")
         return Response(content=str(response), media_type="application/xml")
 
     # 4. Procesar respuesta conversacional con Sofia Lin en el idioma detectado (con Caller ID de Twilio)
