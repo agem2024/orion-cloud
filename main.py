@@ -797,8 +797,8 @@ def call_llm_hybrid(user_prompt: str, system_prompt: str = _SOFIA_SYSTEM_PROMPT,
                 try:
                     g_client = genai.Client(api_key=g_key.strip(), http_options=g_http_opts)
                     for g_model in (
-                        "gemini-flash-lite-latest",
                         "gemini-3.5-flash-lite",
+                        "gemini-flash-lite-latest",
                     ):
                         try:
                             g_resp = g_client.models.generate_content(
@@ -1423,14 +1423,20 @@ async def preload_voice_assets():
 
     try:
         logger.info("[STARTUP] Precalentando motor TTS para saludos y prompts fijos de Sofia Lin...")
+        sem = asyncio.Semaphore(2)
+
+        async def _preload_limited(raw_text: str, lang_code: str):
+            async with sem:
+                await _preload_one(raw_text, lang_code)
+
         tasks = [
-            _preload_one(INITIAL_GREETING_EN, "en"),
-            _preload_one(RETRY_PROMPTS["en"], "en"),
-            _preload_one(RETRY_PROMPTS["es"], "es"),
-            _preload_one(GOODBYE_PROMPTS["en"], "en"),
-            _preload_one(GOODBYE_PROMPTS["es"], "es"),
-            _preload_one(TRANSFER_PROMPTS["en"], "en"),
-            _preload_one(TRANSFER_PROMPTS["es"], "es"),
+            _preload_limited(INITIAL_GREETING_EN, "en"),
+            _preload_limited(RETRY_PROMPTS["en"], "en"),
+            _preload_limited(RETRY_PROMPTS["es"], "es"),
+            _preload_limited(GOODBYE_PROMPTS["en"], "en"),
+            _preload_limited(GOODBYE_PROMPTS["es"], "es"),
+            _preload_limited(TRANSFER_PROMPTS["en"], "en"),
+            _preload_limited(TRANSFER_PROMPTS["es"], "es"),
         ]
         await asyncio.gather(*tasks, return_exceptions=True)
         logger.info(f"[STARTUP] Precarga TTS completada ({len(_TTS_CACHE)} audios en memoria)")
