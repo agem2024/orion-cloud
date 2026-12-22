@@ -4044,12 +4044,34 @@ async def mp_create_billing_portal_session(request: Request):
 # ==============================================================================
 # FASE 3: INFORMES PERIODICOS (DIARIO / SEMANAL) Y PANEL EJECUTIVO UNIFICADO
 # ==============================================================================
+def _get_derived_report_dispatch_key() -> str:
+    """Llave derivada HMAC-SHA256 de un solo sentido para /api/reports/* cuando ADMIN_API_KEY no esta definida."""
+    secret = _get_signing_secret()
+    if not secret or secret == "sofia-local-signing-fallback":
+        return ""
+    return hmac.new(
+        secret.encode("utf-8"),
+        b"sofia-reports-dispatch-v1",
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _is_authorized_report_request(request: Request) -> bool:
+    if _is_authorized_admin(request):
+        return True
+    if (os.getenv("ADMIN_API_KEY") or "").strip():
+        return False
+    provided = (request.headers.get("x-api-key") or request.query_params.get("key") or "").strip()
+    derived = _get_derived_report_dispatch_key()
+    return bool(derived and provided and hmac.compare_digest(provided, derived))
+
+
 @app.get("/api/reports/summary")
 def api_reports_summary(request: Request, period: str = "daily"):
     from fastapi.responses import JSONResponse
     if not _check_rate_limit(_get_client_ip(request), "reports_summary", max_requests=20, window_seconds=60):
         return JSONResponse({"error": "Rate limit exceeded"}, status_code=429)
-    if not _is_authorized_admin(request):
+    if not _is_authorized_report_request(request):
         return JSONResponse({"error": "Forbidden"}, status_code=403)
     base_url = _get_base_url(request)
     dash_url = _build_signed_url(base_url, "/admin/dashboard", "dashboard:admin", ttl_seconds=86400)
@@ -4062,7 +4084,7 @@ async def api_reports_dispatch(request: Request, period: str = "daily"):
     from fastapi.responses import JSONResponse
     if not _check_rate_limit(_get_client_ip(request), "reports_dispatch", max_requests=10, window_seconds=60):
         return JSONResponse({"error": "Rate limit exceeded"}, status_code=429)
-    if not _is_authorized_admin(request):
+    if not _is_authorized_report_request(request):
         return JSONResponse({"error": "Forbidden"}, status_code=403)
 
     base_url = _get_base_url(request)

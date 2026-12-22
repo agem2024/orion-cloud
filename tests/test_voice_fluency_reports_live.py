@@ -412,6 +412,39 @@ def test_gemini_client_enforces_minimum_10s_deadline(monkeypatch):
     main._GEMINI_CLIENT_CACHE.clear()
 
 
+def test_reports_dispatch_accepts_derived_hmac_when_admin_key_unset(monkeypatch):
+    monkeypatch.delenv("ADMIN_API_KEY", raising=False)
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", "unit-test-signing-seed-only")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:fake-test-token")
+    monkeypatch.setattr(main, "_send_email_universal", lambda *args, **kwargs: True)
+
+    async def _fake_tg(chat_id, text, parse_mode="Markdown"):
+        assert parse_mode == "HTML"
+        return True
+
+    monkeypatch.setattr(main, "send_telegram_message", _fake_tg)
+    client = TestClient(main.app)
+
+    # Without key from non-localhost Host -> 403
+    r_bad = client.post(
+        "/api/reports/dispatch?period=daily",
+        headers={"Host": "orion-cloud-1.onrender.com", "X-API-Key": "wrong-key"},
+    )
+    assert r_bad.status_code == 403
+
+    # With derived one-way HMAC key -> 200
+    derived = main._get_derived_report_dispatch_key()
+    assert len(derived) == 64
+    r_ok = client.post(
+        "/api/reports/dispatch?period=daily",
+        headers={"Host": "orion-cloud-1.onrender.com", "X-API-Key": derived},
+    )
+    assert r_ok.status_code == 200
+    body = r_ok.json()
+    assert body["telegram_sent"] is True
+    assert body["email_sent"] is True
+
+
 def test_zero_secrets_or_emojis_in_runtime_modules():
     secret_patterns = [
         re.compile(r"AIza[0-9A-Za-z\-_]{25,}"),
