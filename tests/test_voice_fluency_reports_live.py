@@ -300,7 +300,7 @@ def test_telegram_voice_uses_active_gemini_35_model(monkeypatch):
         },
     )
     assert r.status_code == 200
-    assert used_models == ["gemini-3.5-flash-lite"]
+    assert used_models == ["gemini-3-flash-preview"]
     assert len(sent) == 1
     assert "Tengo una fuga en San Jose" in sent[0][1]
 
@@ -403,12 +403,15 @@ def test_gemini_client_enforces_minimum_10s_deadline(monkeypatch):
     class _FakeClient:
         def __init__(self, api_key=None, http_options=None):
             captured["timeout"] = getattr(http_options, "timeout", None)
+            retry_opts = getattr(http_options, "retry_options", None)
+            captured["attempts"] = getattr(retry_opts, "attempts", None)
 
     import google.genai as _genai
     main._GEMINI_CLIENT_CACHE.clear()
     monkeypatch.setattr(_genai, "Client", _FakeClient)
     main._get_gemini_client("fake-key-for-unit-test", timeout_ms=3000)
     assert captured["timeout"] >= 10000
+    assert captured["attempts"] == 1
     main._GEMINI_CLIENT_CACHE.clear()
 
 

@@ -843,7 +843,7 @@ _GEMINI_CLIENT_CACHE: dict = {}
 
 
 def _get_gemini_client(api_key: str, timeout_ms: int = 10000):
-    """Reutiliza clientes Google GenAI (pool keep-alive; minimo oficial Gemini API deadline = 10000ms)."""
+    """Reutiliza clientes Google GenAI (pool keep-alive; deadline minimo oficial 10s y 1 intento para failover rapido ante 503)."""
     from google import genai
     from google.genai import types
 
@@ -851,7 +851,10 @@ def _get_gemini_client(api_key: str, timeout_ms: int = 10000):
     cache_key = (api_key.strip(), safe_timeout)
     cli = _GEMINI_CLIENT_CACHE.get(cache_key)
     if cli is None:
-        cli = genai.Client(api_key=api_key.strip(), http_options=types.HttpOptions(timeout=safe_timeout))
+        http_kwargs = {"timeout": safe_timeout}
+        if hasattr(types, "HttpRetryOptions"):
+            http_kwargs["retry_options"] = types.HttpRetryOptions(attempts=1)
+        cli = genai.Client(api_key=api_key.strip(), http_options=types.HttpOptions(**http_kwargs))
         if len(_GEMINI_CLIENT_CACHE) > 8:
             _GEMINI_CLIENT_CACHE.clear()
         _GEMINI_CLIENT_CACHE[cache_key] = cli
@@ -860,8 +863,8 @@ def _get_gemini_client(api_key: str, timeout_ms: int = 10000):
 
 def call_llm_hybrid(user_prompt: str, system_prompt: str = _SOFIA_SYSTEM_PROMPT, max_tokens: int = 1200, json_mode: bool = False) -> str:
     """
-    Motor de IA de Sofia Lin: Google Gemini (gemini-3.5-flash-lite primario) con clientes
-    reutilizados, thinking_level=minimal para latencia minima y deadline minimo oficial 10s.
+    Motor de IA de Sofia Lin: Google Gemini con clientes reutilizados, failover inmediato
+    sin reintentos bloqueantes ante 503, thinking_level=minimal y deadline minimo oficial 10s.
     Soporta json_mode nativo y contents multi-turno o texto simple.
     """
     gemini_keys = [
@@ -889,6 +892,7 @@ def call_llm_hybrid(user_prompt: str, system_prompt: str = _SOFIA_SYSTEM_PROMPT,
                 try:
                     g_client = _get_gemini_client(g_key, timeout_ms=10000)
                     for g_model in (
+                        "gemini-3-flash-preview",
                         "gemini-3.5-flash-lite",
                         "gemini-flash-lite-latest",
                     ):
@@ -1835,14 +1839,27 @@ async def telegram_webhook(req: Request, token: str = ""):
 
                                     def _transcribe_sync(raw_audio: bytes, key_str: str) -> str:
                                         g_cli = _get_gemini_client(key_str, timeout_ms=15000)
-                                        g_resp = g_cli.models.generate_content(
-                                            model="gemini-3.5-flash-lite",
-                                            contents=[
-                                                g_types.Part.from_bytes(data=raw_audio, mime_type="audio/ogg"),
-                                                "Transcribe this voice message accurately in its original language. Return only the transcription text.",
-                                            ],
-                                        )
-                                        return (g_resp.text or "").strip()
+                                        t_cfg_kw = {}
+                                        try:
+                                            t_cfg_kw["thinking_config"] = g_types.ThinkingConfig(thinking_level="minimal")
+                                        except Exception:
+                                            pass
+                                        t_cfg = g_types.GenerateContentConfig(**t_cfg_kw) if t_cfg_kw else None
+                                        for stt_model in ("gemini-3-flash-preview", "gemini-3.5-flash-lite"):
+                                            try:
+                                                g_resp = g_cli.models.generate_content(
+                                                    model=stt_model,
+                                                    contents=[
+                                                        g_types.Part.from_bytes(data=raw_audio, mime_type="audio/ogg"),
+                                                        "Transcribe this voice message accurately in its original language. Return only the transcription text.",
+                                                    ],
+                                                    config=t_cfg,
+                                                )
+                                                if g_resp.text and g_resp.text.strip():
+                                                    return g_resp.text.strip()
+                                            except Exception as stt_err:
+                                                logger.warning(f"[TG VOICE] Aviso modelo {stt_model}: {stt_err}")
+                                        return ""
 
                                     transcribed = await asyncio.to_thread(_transcribe_sync, audio_resp.content, g_key)
                 except Exception as v_err:
