@@ -1,5 +1,7 @@
 name: Sofia Lin Scheduled Reports
 
+permissions: {}
+
 on:
   schedule:
     - cron: '0 4 * * *'
@@ -10,6 +12,10 @@ on:
         description: 'Report period (daily or weekly)'
         required: true
         default: 'daily'
+        type: choice
+        options:
+          - daily
+          - weekly
 
 jobs:
   dispatch-report:
@@ -17,16 +23,37 @@ jobs:
     steps:
       - name: Determine Period
         id: cfg
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PERIOD: ${{ github.event.inputs.period }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "period=${{ github.event.inputs.period }}" >> $GITHUB_OUTPUT
-          elif [ "${{ github.event.schedule }}" = "0 16 * * 1" ]; then
-            echo "period=weekly" >> $GITHUB_OUTPUT
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            PERIOD="$INPUT_PERIOD"
+          elif [ "$EVENT_SCHEDULE" = "0 16 * * 1" ]; then
+            PERIOD="weekly"
           else
-            echo "period=daily" >> $GITHUB_OUTPUT
+            PERIOD="daily"
           fi
+          case "$PERIOD" in
+            daily|weekly) ;;
+            *) echo "ERROR: Invalid period value"; exit 1 ;;
+          esac
+          echo "period=$PERIOD" >> "$GITHUB_OUTPUT"
+
+      - name: Warm Up Render Server
+        run: |
+          curl -fsS --retry 3 --retry-delay 8 --max-time 45 \
+            "https://orion-cloud-1.onrender.com/health/version" > /dev/null
 
       - name: Dispatch Report via Sofia Lin API
+        env:
+          REPORT_PERIOD: ${{ steps.cfg.outputs.period }}
         run: |
-          curl -fsS -X POST "https://orion-cloud-1.onrender.com/api/reports/dispatch?period=${{ steps.cfg.outputs.period }}" \
+          case "$REPORT_PERIOD" in
+            daily|weekly) ;;
+            *) echo "ERROR: Invalid report period"; exit 1 ;;
+          esac
+          curl -fsS --retry 3 --retry-delay 10 --max-time 60 \
+            -X POST "https://orion-cloud-1.onrender.com/api/reports/dispatch?period=${REPORT_PERIOD}" \
             -H "X-API-Key: ${{ secrets.SOFIA_ADMIN_API_KEY }}"

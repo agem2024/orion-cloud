@@ -31,6 +31,7 @@ from data_layer.local_store import (
     get_period_metrics as store_get_period_metrics,
 )
 from data_layer.cloud_sync import (
+    fetch_supabase_rows,
     sync_appointment_to_supabase,
     sync_call_event_to_supabase,
     sync_message_to_supabase,
@@ -59,14 +60,15 @@ else:
 
 # ============ MEMORIA DE SESION DE VOZ Y TTL ============
 call_sessions = {}
+call_slot_state: dict = {}
 session_last_seen: dict = {}
 _TRANSFER_SCREEN_ATTEMPTS: dict = {}
 SESSION_TTL_SECONDS = 3600
 
-# Saludo inicial oficial agil (Legal CPC § 632 + CSLB Lic. C-36 #1156542 + Multilingue)
+# Saludo inicial agil (~5.5s, cumple Legal CPC § 632 + CSLB Lic. C-36 #1156542 + Bilingue)
 INITIAL_GREETING_EN = (
-    "Notice, this call may be recorded. Morales Plumbing, License C 36 number 1156542. "
-    "This is Sofia Lin, English and Spanish available. How can I help you today?"
+    "This call may be recorded. Morales Plumbing, License C 36 1156542, "
+    "this is Sofia. English or Spanish, how can I help you today?"
 )
 
 
@@ -88,6 +90,7 @@ def _cleanup_stale_sessions() -> None:
         session_last_seen.pop(sid, None)
         text_sessions.pop(sid, None)
         call_sessions.pop(sid, None)
+        call_slot_state.pop(sid, None)
         if sid.startswith("phone_"):
             _TRANSFER_SCREEN_ATTEMPTS.pop(sid[6:], None)
             voice_call_languages.pop(sid[6:], None)
@@ -176,8 +179,26 @@ def _is_authorized_web_or_admin(request: Request) -> bool:
 
 
 HUMAN_DISPATCH_NUMBER = (os.getenv("HUMAN_DISPATCH_NUMBER") or "+16692342444").strip()
-_CRITICAL_GAS_RE = re.compile(r"(smell\s+gas|gas\s+leak|olor\s+a\s+gas|fuga\s+de\s+gas|huele\s+a\s+gas)", re.IGNORECASE)
-_CRITICAL_FLOOD_RE = re.compile(r"(active\s+flooding|burst\s+pipe|flooding|inundacion|se\s+esta\s+inundando|tuberia\s+rota|water\s+everywhere)", re.IGNORECASE)
+_CRITICAL_GAS_RE = re.compile(
+    r"(smell(?:s|ing)?\s+(?:like\s+)?gas|gas\s+leak|rotten\s+eggs?|"
+    r"olor\s+a\s+gas|fuga\s+de\s+gas|huele\s+a\s+gas|escape\s+de\s+gas|se\s+escapa\s+el\s+gas)",
+    re.IGNORECASE,
+)
+_CRITICAL_FLOOD_RE = re.compile(
+    r"(active\s+flooding|burst\s+pipe|pipe\s+(?:burst|broke)|broken\s+pipe|"
+    r"flooding|water\s+(?:everywhere|gushing|spraying|pouring)|"
+    r"inundacion|se\s+esta\s+inundando|tuberia\s+rota|se\s+(?:rompio|revento)\s+(?:el\s+tubo|la\s+tuberia)|"
+    r"sewer\s+backup|raw\s+sewage|aguas\s+negras)",
+    re.IGNORECASE,
+)
+
+
+def _strip_accents_fast(val: str) -> str:
+    import unicodedata
+    return "".join(
+        c for c in unicodedata.normalize("NFD", str(val or ""))
+        if unicodedata.category(c) != "Mn"
+    )
 
 
 def _get_signing_secret() -> str:
@@ -245,11 +266,27 @@ def _verify_twilio_signature(request: Request, form_params: dict) -> bool:
 
 
 def _detect_critical_emergency(text: str) -> str:
-    val = str(text or "")
+    val = _strip_accents_fast(text)
     if _CRITICAL_GAS_RE.search(val):
         return "gas_leak"
     if _CRITICAL_FLOOD_RE.search(val):
         return "active_flooding"
+    return ""
+
+
+def _get_p0_safety_instruction(emerg_kind: str, lang: str = "en") -> str:
+    if emerg_kind == "gas_leak":
+        return (
+            "Por su seguridad, evacue la propiedad de inmediato, no toque interruptores electricos y llame al 911 o PG&E de inmediato. "
+            if lang == "es"
+            else "For your safety, please evacuate the building immediately, do not touch any electrical switches, and call 911 or PG&E right away. "
+        )
+    if emerg_kind == "active_flooding":
+        return (
+            "Primero cierre de inmediato la llave de paso principal de agua si es seguro hacerlo para evitar danos mayores. "
+            if lang == "es"
+            else "First, please shut off your Main Water Shutoff Valve right away if it is safe to do so to prevent further water damage. "
+        )
     return ""
 
 
@@ -352,7 +389,7 @@ CORPORATE INFORMATION AND IMMUTABLE RULES
    - Direct Line - On-Duty Human Dispatcher: (669) 234-2444
    - Official Email: moralesplumbing026@gmail.com
    - Website: www.morales-plumbing.com
-   - Founder & Technical Director: Alex G. Espinosa (Master Plumber & Environmental Engineer)
+   - Founder & Technical Director: Alex G. Espinosa Morales (Owner & Principal | C-36 Licensed Contractor)
 
 2. UNIVERSAL MULTILINGUAL SUPPORT & DYNAMIC ADAPTATION (ALL LANGUAGES):
    - LANGUAGE PRIORITY & DIALECT STANDARDS:
@@ -404,7 +441,7 @@ CORPORATE INFORMATION AND IMMUTABLE RULES
      * Plan Premium ($49.99/mo): 20% discount on all PriceBook services + 24/7 priority emergency dispatch with no surcharge + 2 VIP maintenance services (SeeSnake inspection + Tankless descaling).
 
 5B. CRITICAL EMERGENCY & LIFE-SAFETY PROTOCOLS (MANDATORY FIRST RESPONSE):
-   - GAS SMELL / GAS LEAK: Immediately instruct the customer to evacuate the building right away, NOT touch any electrical switches or lights, turn off the main gas valve at the meter only if safe, and call 911 / PG&E (1-800-743-5000) plus our direct emergency line (669) 234-2444.
+   - GAS SMELL / GAS LEAK: Immediately instruct the customer to evacuate the building right away, NOT touch any electrical switches or lights, and call 911 / PG&E (1-800-743-5000) immediately plus our direct emergency line (669) 234-2444. Never tell callers to attempt DIY gas meter shutoff.
    - ACTIVE FLOODING / BURST PIPE (INUNDACION ACTIVA): Immediately instruct the customer FIRST to locate and close the Main Water Shutoff Valve (llave de paso principal de agua) right away to stop the water damage, while we urgently collect their address and dispatch an emergency plumber.
 
 6. HUMAN DISPATCH TRANSFER & OWNER SCREENING:
@@ -442,15 +479,17 @@ CORPORATE INFORMATION AND IMMUTABLE RULES
 
 _SOFIA_VOICE_SYSTEM_PROMPT = """You are Sofia Lin, live phone dispatcher for MORALES PLUMBING (CSLB Lic. C-36 #1156542, San Jose, CA).
 Office: (669) 213-4422 | Direct Dispatch: (669) 234-2444 | Web: www.morales-plumbing.com
+Service Coverage: San Jose, Santa Clara, Sunnyvale, Cupertino, Mountain View, Campbell, Los Gatos, Milpitas, Morgan Hill, Gilroy, Palo Alto, Saratoga.
 
 RULES FOR LIVE PHONE CALLS:
 1. LANGUAGE & TONE: Reply in the exact language the customer uses (Neutral Californian English, Neutral Latin American Spanish with "usted", Chinese, Vietnamese, Tagalog, etc.). Warm, calm, natural human cadence.
 2. BREVITY: 1 to 2 short spoken sentences per turn. Ask ONE single question at a time. ZERO emojis, ZERO markdown, ZERO bullet lists.
 3. LIFE-SAFETY FIRST:
-   - Gas smell/leak: tell caller to evacuate immediately, not touch switches, and call 911 / PG&E plus (669) 234-2444.
-   - Active flooding/burst pipe: FIRST instruct them to close the Main Water Shutoff Valve, then get address urgently.
+   - Gas smell/leak: IMMEDIATELY tell caller to evacuate right away, not touch switches, and call 911 / PG&E plus (669) 234-2444.
+   - Active flooding/burst pipe: FIRST instruct them to close the Main Water Shutoff Valve if safe, then get address urgently.
 4. 4-STEP INTAKE (gather naturally):
-   - Plumbing issue & urgency, property address/city & type (home/condo/commercial), caller name & phone, and preferred window (8-10 AM, 10-12 PM, 12-2 PM, 2-4 PM, 4-6 PM, or ASAP).
+   - Plumbing issue & urgency, property address/city & property type (home, condo/HOA, commercial, or GC project), caller name (use verified Caller ID for phone), and preferred window (8-10 AM, 10-12 PM, 12-2 PM, 2-4 PM, 4-6 PM, or ASAP).
+   - Commercial / General Contractor / multi-unit bid leads: qualify scope and escalate to direct dispatch (669) 234-2444.
 5. PRICING POLICY:
    - NO FIXED QUOTES over the phone; exact costs require on-site inspection.
    - First visit / evaluation is $0 (Plan Free $0 Diagnostic Fee); additional visits outside plan are $68 base + per-mile over 20 miles from San Jose 95123.
@@ -487,11 +526,9 @@ def sanitize_text_for_speech(text: str, lang: str = "en") -> str:
     )
     s = emoji_regex.sub(" ", s)
     
-    # 3. Eliminar etiquetas entre corchetes tipo [ORDEN], [TICKET], [BOT], [AI], [CLIENTE], etc.
-    s = re.sub(r'\[[A-Za-z0-9_\-\s]+\]', ' ', s)
-    
-    # 4. Enlaces markdown [texto](url) -> texto y URLs habladas limpiamente
+    # 3. Enlaces markdown [texto](url) -> texto (ANTES de remover etiquetas [TAG]) y URLs habladas limpiamente
     s = re.sub(r'\[([^\]]+)\]\([^\)]+\)', r'\1', s)
+    s = re.sub(r'\[[A-Za-z0-9_\-\s]+\]', ' ', s)
     s = re.sub(
         r'https?://(?:www\.)?morales-plumbing\.com\S*',
         'morales plumbing punto com' if lang == 'es' else 'morales plumbing dot com',
@@ -508,58 +545,86 @@ def sanitize_text_for_speech(text: str, lang: str = "en") -> str:
     
     # 5. Numeros de telefono: convertir (669) 213-4422 o 669-213-4422 a bloques pronunciables sin guion ni parentesis: "669, 213, 4422"
     s = re.sub(r'(?:\+?1[\s\-\.]*)?\(?(\d{3})\)?[\s\-\.]+(\d{3})[\s\-\.]+(\d{4})', r'\1, \2, \3', s)
-    
+
+    # 5B. Rangos horarios hablados de forma natural (8-10 AM -> 8 to 10 AM / 8 a 10 AM)
+    range_word = 'a' if lang == 'es' else 'to'
+    s = re.sub(
+        r'\b(\d{1,2}(?::\d{2})?)\s*[-–—]\s*(\d{1,2}(?::\d{2})?)\s*(AM|PM|am|pm)\b',
+        rf'\1 {range_word} \2 \3',
+        s,
+    )
+
     # 6. Licencia C-36 y numero de licencia sin hashtag ni guion (para que suene como voz humana nativa)
     s = re.sub(r'\bLic\.\s*', 'Licencia ' if lang == 'es' else 'License ', s, flags=re.IGNORECASE)
     s = re.sub(r'\bC-36\b', 'C 36', s, flags=re.IGNORECASE)
     s = re.sub(r'#1156542\b', '11 56 542', s)
     s = re.sub(r'#(\d+)', r'número \1' if lang == 'es' else r'number \1', s)
     s = s.replace('#', ' ')
-    
+
     # 7. Codigos MP-XXXX -> MP XXXX (sin guion)
     s = re.sub(r'\bMP-(\w+)\b', r'MP \1', s)
-    
-    # 8. Precios en dolares convertidos a lenguaje hablado natural
+
+    # 8. Precios en dolares, porcentajes y frecuencias (/mo, /mes) convertidos a lenguaje hablado natural
     if lang == "es":
+        s = re.sub(r'/mo\b|/mes\b', ' al mes', s, flags=re.IGNORECASE)
+        s = re.sub(r'(\d+(?:\.\d+)?)\s*%', r'\1 por ciento', s)
         s = re.sub(r'\$0(?:\.00)?\b', 'cero dólares', s)
-        s = re.sub(r'\$(\d+)\.00\b', r'\1 dólares', s)
-        s = re.sub(r'\$(\d+)\.(\d{2})\b', r'\1 dólares con \2 centavos', s)
+        s = re.sub(r'\$(\d{1,3}(?:,\d{3})+|\d+)\.00\b', lambda m: m.group(1).replace(',', '') + ' dólares', s)
+        s = re.sub(r'\$(\d{1,3}(?:,\d{3})+|\d+)\.(\d{2})\b', lambda m: m.group(1).replace(',', '') + f' dólares con {m.group(2)} centavos', s)
+        s = re.sub(r'\$(\d{1,3}(?:,\d{3})+|\d+)\b', lambda m: m.group(1).replace(',', '') + ' dólares', s)
     else:
+        s = re.sub(r'/mo\b', ' per month', s, flags=re.IGNORECASE)
+        s = re.sub(r'(\d+(?:\.\d+)?)\s*%', r'\1 percent', s)
         s = re.sub(r'\$0(?:\.00)?\b', 'zero dollars', s)
-        s = re.sub(r'\$(\d+)\.00\b', r'\1 dollars', s)
-        s = re.sub(r'\$(\d+)\.(\d{2})\b', r'\1 dollars and \2 cents', s)
+        s = re.sub(r'\$(\d{1,3}(?:,\d{3})+|\d+)\.00\b', lambda m: m.group(1).replace(',', '') + ' dollars', s)
+        s = re.sub(r'\$(\d{1,3}(?:,\d{3})+|\d+)\.(\d{2})\b', lambda m: m.group(1).replace(',', '') + f' dollars and {m.group(2)} cents', s)
+        s = re.sub(r'\$(\d{1,3}(?:,\d{3})+|\d+)\b', lambda m: m.group(1).replace(',', '') + ' dollars', s)
     s = s.replace('$', ' ')
-    
+
     # 9. Formato markdown puro (*, _, `, ~, >, |, ^)
     s = re.sub(r'[*_`~>|\^]', ' ', s)
-    
-    # 10. Viñetas y marcadores graficos
-    s = re.sub(r'[•◦▪▫◆●■\u2605\u2606\-–—]\s+', ', ', s)
-    
-    # 11. Parentesis, corchetes, llaves: reemplazarlos por comas para entonacion humana natural
-    s = re.sub(r'[\[\]{}()]', ', ', s)
-    
-    # 12. Dos puntos y punto y coma: reemplazarlos por comas para pausa natural
-    s = re.sub(r'[:;]', ', ', s)
-    
-    # 13. Guiones restantes entre palabras
-    s = re.sub(r'\s*[-—–]+\s*', ', ', s)
-    
-    # 14. Barras y signos matematicos
+
+    # 10. Normalizar apostrofes tipograficos dentro de contracciones (I’d -> I'd, don’t -> don't)
+    s = re.sub(r'(?<=\w)[’‘](?=\w)', "'", s)
+
+    # 11. Viñetas y marcadores graficos al inicio de linea o item
+    s = re.sub(r'(?:^|\n)\s*[•◦▪▫◆●■\u2605\u2606\-–—]\s+', ', ', s)
+    s = re.sub(r'[•◦▪▫◆●■\u2605\u2606]', ' ', s)
+
+    # 12. Palabras compuestas con guion (on-site, single-family, water-heater): espacio sin pausa forzada
+    s = re.sub(r'(?<=\w)[-–—](?=\w)', ' ', s)
+
+    # 13. Guiones sueltos usados como separador de clausula
+    s = re.sub(r'\s+[-—–]+\s+', ', ', s)
+    s = re.sub(r'[-—–]+', ' ', s)
+
+    # 14. Parentesis, corchetes, llaves y dos puntos (PRESERVA horas tipo 10:30 AM)
+    s = re.sub(r'\s*\(\s*', ', ', s)
+    s = re.sub(r'\s*\)\s*', ', ', s)
+    s = re.sub(r'[\[\]{}]', ' ', s)
+    s = re.sub(r'(?<!\d):|:(?!\d)', ', ', s)
+    s = s.replace(';', ', ')
+
+    # 15. Barras y signos matematicos
     s = re.sub(r'[/\\+%=]', ' ', s)
-    
-    # 15. Comillas simples, dobles y tipograficas
-    s = re.sub(r'["\'«»“”‘’]', ' ', s)
-    
-    # 16. Normalizar comas y puntos consecutivos
-    s = re.sub(r'\s*,\s*([,.]+)', r'\1', s)
+
+    # 16. Comillas dobles y comillas simples sueltas (PRESERVA apostrofes internos en I'd, don't, we'll, it's, what's)
+    s = re.sub(r'["«»“”]', ' ', s)
+    s = re.sub(r"(?<!\w)['’‘]|['’‘](?!\w)", ' ', s)
+
+    # 17. Normalizar comas y puntos consecutivos (PRESERVA decimales 2.5, emails gmail.com y abreviaturas a.m.)
+    s = re.sub(r',\s*([.!?])', r'\1', s)
+    s = re.sub(r'([.!?])\s*,', r'\1 ', s)
+    s = re.sub(r'(?:,\s*){2,}', ', ', s)
     s = re.sub(r'\s*,\s*', ', ', s)
-    s = re.sub(r'\s*\.\s*', '. ', s)
-    
-    # 17. Limpiar espacios repetidos y puntuacion huerfana
+    s = re.sub(r'\s+\.', '.', s)
+    s = re.sub(r'\.(?=\s+[A-ZÁÉÍÓÚÑ¡¿])', '. ', s)
+
+    # 18. Limpiar espacios repetidos y puntuacion huerfana
     s = re.sub(r'\s+', ' ', s).strip()
     s = re.sub(r'^[,\s\-]+', '', s).strip()
-    
+    s = re.sub(r',\s*$', '', s).strip()
+
     return s
 
 def detect_customer_language(text: str) -> str:
@@ -602,22 +667,25 @@ def detect_customer_language(text: str) -> str:
     lower = cleaned.lower()
     
     # 2.0 Peticiones explícitas de cambio de idioma (Voice Switch Triggers)
-    # Si el cliente solicita español explícitamente tras el saludo en inglés
+    # Evaluar primero peticiones explicitas de ingles (evita falsos positivos como "I do not speak Spanish, English please")
+    if re.search(r"\b(english\s+please|in\s+english|speak\s+english|switch\s+to\s+english|do\s+not\s+speak\s+spanish|don'?t\s+speak\s+spanish)\b", lower):
+        return "en"
+
     es_switch_triggers = [
-        "spanish", "español", "espanol", "habla español", "hablas español", "hablo español",
+        "habla español", "hablas español", "hablo español", "habla espanol", "hablas espanol",
         "en español", "en espanol", "speak spanish", "can you speak spanish", "do you speak spanish",
         "spanish please", "no hablo ingles", "no hablo inglés", "alguien que hable español",
         "alguien en español", "por favor en español"
     ]
-    if any(trigger in lower for trigger in es_switch_triggers):
+    if any(trigger in lower for trigger in es_switch_triggers) or lower.strip() in ("spanish", "español", "espanol"):
         return "es"
 
-    # Peticiones explícitas en otros idiomas
-    if any(trigger in lower for trigger in ["chinese", "mandarin", "cantonese", "普通话", "中文"]):
+    # Peticiones explícitas en otros idiomas (requieren intencion de idioma, no sustantivos como "Chinese restaurant")
+    if re.search(r"(?:speak|in|switch\s+to)\s+(?:chinese|mandarin|cantonese)|(?:chinese|mandarin|cantonese)\s+please|普通话|中文", lower):
         return "zh"
-    if any(trigger in lower for trigger in ["vietnamese", "tiếng việt", "tieng viet"]):
+    if re.search(r"(?:speak|in|switch\s+to)\s+vietnamese|vietnamese\s+please|tiếng việt|tieng viet", lower):
         return "vi"
-    if any(trigger in lower for trigger in ["tagalog", "filipino", "pinoy"]):
+    if re.search(r"(?:speak|in|switch\s+to)\s+(?:tagalog|filipino)|(?:tagalog|filipino)\s+please", lower):
         return "tl"
 
     # Vietnamita (Diacríticos tonales característicos o vocabulario esencial)
@@ -626,16 +694,14 @@ def detect_customer_language(text: str) -> str:
     if len(vi_diacritics) >= 2 or any(w in lower for w in vi_words):
         return "vi"
 
-    # Tagalog / Filipino (Bahía de San Francisco / Silicon Valley)
-    tl_words = ["kamusta", "kumusta", "magandang", "araw", "umaga", "gabi", "salamat", "tubig", "tagas", "tubero", "barado", "gripo", "lababo", "inidoro", "tulong", "kailangan", "magkano", "bahay", "po", "opo"]
-    if any(re.search(r'\b' + re.escape(w) + r'\b', lower) for w in tl_words):
-        return "tl"
+    # Tagalog / Filipino (evaluado por puntuacion junto al resto de idiomas latinos; sin palabras ambiguas ES/EN como "inidoro", "po", "gabi")
+    tl_words = ["kamusta", "kumusta", "magandang", "araw", "umaga", "salamat", "tubig", "tagas", "tubero", "barado", "gripo", "lababo", "tulong", "kailangan", "magkano", "bahay", "opo"]
 
     # Español (Secundario prioritario en California / Bay Area - Español Neutro Latinoamericano)
     # NOTA: Sin palabras exclusivamente inglesas ('sink', 'boiler', 'wc') para evitar falsos positivos en ingles.
     es_words = [
         "hola", "buenos días", "buenos dias", "buenas tardes", "buenas noches", "buenas", "buenos",
-        "que tal", "qué tal", "alo", "aló", "fuga", "gotera", "goteo", "agua", "tubería", "tuberia",
+        "que tal", "qué tal", "alo", "aló", "fuga", "gotera", "goteo", "goteando", "agua", "tubería", "tuberia",
         "tuberias", "tuberías", "tubo", "tubos", "drenaje", "cañería", "caneria", "plomero", "fontanero",
         "baño", "bano", "inodoro", "calentador", "lavabo", "lavamanos", "fregadero",
         "triturador", "regadera", "ducha", "llave", "valvula", "válvula", "alcantarillado",
@@ -644,7 +710,12 @@ def detect_customer_language(text: str) -> str:
         "casa", "rentando", "dueño", "dueno", "hablar", "tecnico", "técnico", "por favor", "quiero",
         "tengo", "necesito", "persona", "humano", "alguien", "supervisor", "despachador", "comunícame",
         "comunicame", "vivo", "atasco", "tapado", "bloqueado", "disculpe", "perdone", "si", "sí",
-        "claro", "inmueble", "departamento", "apartamento", "condominio", "cocina", "servicio", "reparar"
+        "claro", "inmueble", "departamento", "apartamento", "condominio", "cocina", "servicio", "reparar",
+        "mañana", "manana", "hoy", "tarde", "noche", "calle", "avenida", "direccion", "dirección",
+        "telefono", "teléfono", "nombre", "llamo", "soy", "estoy", "aqui", "aquí", "para", "puede",
+        "pueden", "vengan", "venir", "urgente", "roto", "rota", "fria", "fría", "caliente", "patio",
+        "perro", "perrito", "mascota", "porton", "portón", "codigo", "código", "correo",
+        "dos", "tres", "cuatro", "cinco", "seis", "siete", "ocho", "nueve", "diez", "doce", "entre"
     ]
 
     # Portugués (Vocabulario distintivo: falar, vazamento, encanador, obrigado)
@@ -680,6 +751,7 @@ def detect_customer_language(text: str) -> str:
 
     scores = {
         "es": _score_words(es_words),
+        "tl": _score_words(tl_words),
         "pt": _score_words(pt_words),
         "fr": _score_words(fr_words),
         "de": _score_words(de_words),
@@ -767,35 +839,55 @@ GOODBYE_PROMPTS = {
 voice_call_languages: dict = {}
 
 
+_GEMINI_CLIENT_CACHE: dict = {}
+
+
+def _get_gemini_client(api_key: str, timeout_ms: int = 10000):
+    """Reutiliza clientes Google GenAI (pool keep-alive; minimo oficial Gemini API deadline = 10000ms)."""
+    from google import genai
+    from google.genai import types
+
+    safe_timeout = max(10000, int(timeout_ms))
+    cache_key = (api_key.strip(), safe_timeout)
+    cli = _GEMINI_CLIENT_CACHE.get(cache_key)
+    if cli is None:
+        cli = genai.Client(api_key=api_key.strip(), http_options=types.HttpOptions(timeout=safe_timeout))
+        if len(_GEMINI_CLIENT_CACHE) > 8:
+            _GEMINI_CLIENT_CACHE.clear()
+        _GEMINI_CLIENT_CACHE[cache_key] = cli
+    return cli
+
+
 def call_llm_hybrid(user_prompt: str, system_prompt: str = _SOFIA_SYSTEM_PROMPT, max_tokens: int = 1200, json_mode: bool = False) -> str:
     """
-    Motor de IA de Sofia Lin: Google Gemini con modelos de baja latencia y timeout de 10s (minimo oficial de Gemini API).
-    Soporta json_mode nativo para asegurar JSON valido.
+    Motor de IA de Sofia Lin: Google Gemini (gemini-3.5-flash-lite primario) con clientes
+    reutilizados, thinking_level=minimal para latencia minima y deadline minimo oficial 10s.
+    Soporta json_mode nativo y contents multi-turno o texto simple.
     """
-    # 1. Intentar Google Gemini (Motor Principal con Respaldo de Claves)
     gemini_keys = [
-        k for k in [
+        k.strip() for k in [
             os.getenv("GEMINI_API_KEY") or os.getenv("GEMINI_KEY"),
             os.getenv("GEMINI_API_KEY_BACKUP") or os.getenv("GEMINI_KEY_BACKUP")
         ] if k and k.strip()
     ]
     if gemini_keys:
         try:
-            from google import genai
             from google.genai import types
             config_args = {
                 "system_instruction": system_prompt,
                 "max_output_tokens": max_tokens,
-                "temperature": 0.2 if json_mode else 0.3
             }
             if json_mode:
                 config_args["response_mime_type"] = "application/json"
+            try:
+                config_args["thinking_config"] = types.ThinkingConfig(thinking_level="minimal")
+            except Exception:
+                pass
             g_config = types.GenerateContentConfig(**config_args)
-            g_http_opts = types.HttpOptions(timeout=10000)
 
             for idx, g_key in enumerate(gemini_keys):
                 try:
-                    g_client = genai.Client(api_key=g_key.strip(), http_options=g_http_opts)
+                    g_client = _get_gemini_client(g_key, timeout_ms=10000)
                     for g_model in (
                         "gemini-3.5-flash-lite",
                         "gemini-flash-lite-latest",
@@ -881,13 +973,187 @@ def sofia_text_chat(text: str, user_id: str, lang: str = "auto", caller_phone: s
 
     emerg_kind = _detect_critical_emergency(text)
     if emerg_kind:
-        _log_call_event_dual(user_id, caller_phone or user_id, "emergency_p0", actual_lang, f"{emerg_kind}: {text[:250]}")
+        if channel_name == "phone_call":
+            raw_call_sid = user_id[6:] if user_id.startswith("phone_") else user_id
+            _log_call_event_dual(raw_call_sid, caller_phone or raw_call_sid, "emergency_p0", actual_lang, f"{emerg_kind}: {text[:250]}")
         _send_urgent_owner_alert(
             f"[EMERGENCIA P0 - {emerg_kind.upper()}]",
             f"Canal: {channel_name}\nSesion/ID: {user_id}\nTelefono: {caller_phone or 'N/A'}\nMensaje: {text[:400]}",
         )
 
-    # --- Intentar extraer datos de cita del historial completo cuando haya datos esenciales ---
+    # =========================================================================
+    # RUTA RAPIDA UNIFICADA PARA LLAMADAS DE VOZ (1 SOLA LLAMADA LLM POR TURNO)
+    # Elimina el cuello de botella de 3.8s de doble llamada sincrona (extract + reply)
+    # y mantiene estado estructurado de slots + Caller ID verificado.
+    # =========================================================================
+    if channel_name == "phone_call":
+        slots = call_slot_state.setdefault(
+            user_id,
+            {
+                "name": None,
+                "phone": caller_phone if (caller_phone and caller_phone != "unknown_caller") else None,
+                "email": None,
+                "address": None,
+                "owner_status": None,
+                "property_type": None,
+                "present_person": None,
+                "access_notes": None,
+                "issue": None,
+                "time_window": None,
+                "is_emergency": bool(emerg_kind),
+            },
+        )
+        if caller_phone and caller_phone != "unknown_caller" and not slots.get("phone"):
+            slots["phone"] = caller_phone
+        if emerg_kind:
+            slots["is_emergency"] = True
+
+        recent_turns = [m for m in text_sessions[user_id] if m["role"] != "system"][-10:]
+        conv_lines = "\n".join(
+            f"{'Customer' if m['role'] == 'user' else 'Sofia'}: {m['content']}"
+            for m in recent_turns
+        )
+        known_slots = {k: v for k, v in slots.items() if v not in (None, "", False)}
+        missing_core = [
+            k for k in ("issue", "property_type", "address", "name", "time_window")
+            if not slots.get(k) and not (k == "time_window" and slots.get("is_emergency"))
+        ]
+        time_ctx = _get_california_time_context()
+
+        voice_unified_prompt = (
+            f"Time: {time_ctx}\n"
+            f"Active language: {actual_lang}\n"
+            f"Already collected (DO NOT re-ask these): {_json.dumps(known_slots, ensure_ascii=False)}\n"
+            f"Still needed before booking: {missing_core}\n"
+            f"Conversation:\n{conv_lines}\n\n"
+            "Return ONLY a compact JSON object with keys:\n"
+            '{"reply":"1-2 short warm natural spoken sentences in the customer language, asking ONLY ONE missing item; no emojis, no markdown, no bullet lists",'
+            '"lang":"2-letter ISO code of customer language",'
+            '"fields":{"name":null,"phone":null,"email":null,"address":null,"owner_status":null,"property_type":null,"present_person":null,"access_notes":null,"issue":null,"time_window":null,"is_emergency":false},'
+            '"ready_to_book":false}\n'
+            "Rules:\n"
+            "- Only populate fields explicitly stated by the customer; leave unknown fields null.\n"
+            "- If Caller ID phone is already in 'Already collected', do NOT ask for their phone number again.\n"
+            "- Set ready_to_book=true ONLY when name, phone (or Caller ID), address, issue, and time_window (or is_emergency=true) are ALL known."
+        )
+
+        try:
+            raw_voice = call_llm_hybrid(
+                user_prompt=voice_unified_prompt,
+                system_prompt=_SOFIA_VOICE_SYSTEM_PROMPT,
+                max_tokens=450,
+                json_mode=True,
+            )
+            parsed = None
+            raw_clean = (raw_voice or "").strip()
+            if "{" in raw_clean and "}" in raw_clean:
+                try:
+                    cand = raw_clean.replace("```json", "").replace("```", "").strip()
+                    cand = cand[cand.find("{"):cand.rfind("}") + 1]
+                    obj = _json.loads(cand)
+                    if isinstance(obj, dict) and ("reply" in obj or "fields" in obj):
+                        parsed = obj
+                except Exception:
+                    parsed = None
+
+            if parsed is not None:
+                llm_lang = str(parsed.get("lang") or "").strip().lower()[:2]
+                if llm_lang in TWILIO_SPEECH_LANG_MAP and llm_lang != actual_lang:
+                    actual_lang = llm_lang
+                    if user_id.startswith("phone_"):
+                        voice_call_languages[user_id[6:]] = actual_lang
+
+                new_fields = parsed.get("fields") or {}
+                if isinstance(new_fields, dict):
+                    for fk in ("name", "phone", "email", "address", "owner_status", "property_type", "present_person", "access_notes", "issue", "time_window"):
+                        fv = new_fields.get(fk)
+                        if isinstance(fv, str) and fv.strip() and fv.strip().lower() not in ("null", "none", "n/a", "unknown"):
+                            slots[fk] = fv.strip()
+                    if new_fields.get("is_emergency") is True:
+                        slots["is_emergency"] = True
+
+                has_all_core = bool(
+                    slots.get("name")
+                    and slots.get("phone")
+                    and slots.get("address")
+                    and slots.get("issue")
+                    and (slots.get("time_window") or slots.get("is_emergency"))
+                )
+                should_book_now = bool(
+                    has_all_core and (
+                        parsed.get("ready_to_book") is True
+                        or (len(recent_turns) >= 3 and emerg_kind != "gas_leak")
+                    )
+                )
+                if should_book_now:
+                    name = slots.get("name") or "Customer"
+                    phone = slots.get("phone") or caller_phone or "Not provided"
+                    email = slots.get("email") or "No provisto"
+                    address = slots.get("address") or "Not provided"
+                    owner_status = slots.get("owner_status") or "Por confirmar en sitio"
+                    property_type = slots.get("property_type") or "Casa Unifamiliar (Single Family Home)"
+                    present_person = slots.get("present_person") or name
+                    access_notes = slots.get("access_notes") or "Sin restricciones reportadas"
+                    diagnosis = slots.get("issue") or "On-Site Evaluation & Inspection"
+                    is_emergency = bool(slots.get("is_emergency"))
+                    time_window = slots.get("time_window") or ("ASAP" if is_emergency else "To be coordinated")
+
+                    code = save_appointment(
+                        name=name,
+                        phone=phone,
+                        email=email,
+                        address=address,
+                        status="Pending",
+                        diagnosis=diagnosis,
+                        materials="On-site technical evaluation",
+                        is_emergency=is_emergency,
+                        scheduled_time=time_window,
+                        source=channel_name,
+                        property_type=property_type,
+                        present_person=present_person,
+                        access_notes=access_notes,
+                        owner_status=owner_status,
+                        async_notifications=True,
+                    )
+                    text_sessions.pop(user_id, None)
+                    call_slot_state.pop(user_id, None)
+
+                    safety_prefix = _get_p0_safety_instruction(emerg_kind, actual_lang)
+
+                    confirm_voice = (
+                        f"{safety_prefix}[ORDEN] *MORALES PLUMBING*\n*Codigo de Confirmacion:* `{code}`\nVentana Horaria Asignada: {time_window}"
+                        if actual_lang == "es"
+                        else f"{safety_prefix}[ORDEN] *MORALES PLUMBING*\n*Confirmation Code:* `{code}`\nAssigned Time Window: {time_window}"
+                    )
+                    _log_message_dual(user_id, channel_name, "assistant", actual_lang, confirm_voice)
+                    return confirm_voice
+
+                ai_reply = redact_sensitive_output(str(parsed.get("reply") or "").strip())
+            else:
+                # Compatibilidad con respuestas en texto plano (fallback o pruebas unitarias con mock)
+                ai_reply = redact_sensitive_output(raw_clean)
+
+            if not ai_reply:
+                ai_reply = (
+                    "Con mucho gusto le ayudamos en Morales Plumbing. ¿En qué dirección se encuentra la propiedad?"
+                    if actual_lang == "es"
+                    else "I'd be happy to help you here at Morales Plumbing. What is the service address?"
+                )
+            text_sessions[user_id].append({"role": "assistant", "content": ai_reply})
+            _log_message_dual(user_id, channel_name, "assistant", actual_lang, ai_reply)
+            return ai_reply
+        except Exception as ve:
+            logger.error(f"Sofia voice unified turn error: {ve}")
+            p0_pre = _get_p0_safety_instruction(emerg_kind, actual_lang)
+            fallback_reply = (
+                f"{p0_pre}Con mucho gusto le ayudamos en Morales Plumbing. ¿Me podría indicar su dirección de servicio para coordinar al técnico?"
+                if actual_lang == "es"
+                else f"{p0_pre}I'd be happy to help you here at Morales Plumbing. Could you please share your service address so we can schedule a technician?"
+            )
+            _log_message_dual(user_id, channel_name, "assistant", actual_lang, fallback_reply)
+            return fallback_reply
+
+    # --- Canales de texto (Telegram / Website / WhatsApp): extraer datos cuando haya senales ---
     history_text = "\n".join(
         f"{m['role']}: {m['content']}"
         for m in text_sessions[user_id]
@@ -912,29 +1178,15 @@ def sofia_text_chat(text: str, user_id: str, lang: str = "auto", caller_phone: s
         or ("@" in history_text)
         or bool(re.search(r'\b\d{3}[\s\-\.]?\d{3}[\s\-\.]?\d{4}\b', history_text))
     )
-    has_time_signal = bool(
-        re.search(
-            r"\b(asap|today|hoy|tomorrow|manana|mañana|morning|afternoon|evening|tarde|noche|"
-            r"8\s*[-–a]\s*10|10\s*[-–a]\s*12|12\s*[-–a]\s*2|2\s*[-–a]\s*4|4\s*[-–a]\s*6|\d{1,2}\s*(?:am|pm))\b",
-            history_text.lower(),
-        )
-    )
-    if channel_name == "phone_call":
-        should_try_extract = (
-            has_address_signal
-            and has_contact_signal
-            and ((len(user_msgs) >= 2 and (has_time_signal or bool(emerg_kind))) or len(user_msgs) >= 4)
-        )
-    else:
-        should_try_extract = (len(user_msgs) >= 2 and has_address_signal and has_contact_signal) or (len(user_msgs) >= 4 and has_address_signal)
+    should_try_extract = (len(user_msgs) >= 2 and has_address_signal and has_contact_signal) or (len(user_msgs) >= 4 and has_address_signal)
 
     if should_try_extract:
         extract_prompt = f"""Analiza esta conversación de Morales Plumbing y extrae los datos de la cita de servicio.
 Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
 {{
   "name": "nombre del cliente o null",
-  "phone": "teléfono de contacto del cliente (puede usarse el Caller ID verificado si el cliente llamó por teléfono) o null",
-  "email": "correo electrónico del cliente o null (OPCIONAL para agendar por teléfono)",
+  "phone": "teléfono de contacto del cliente o null",
+  "email": "correo electrónico del cliente o null",
   "address": "dirección completa o ciudad del servicio o null",
   "owner_status": "dueño / propietario (homeowner) o arrendatario / inquilino (renter) o null",
   "present_person": "nombre o relación de la persona adulta que recibirá al técnico o null",
@@ -942,7 +1194,7 @@ Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
   "diagnosis": "descripción del problema de plomería reportado por el cliente o null",
   "time_window": "ventana horaria preferida (8-10 AM, 10-12 PM, 12-2 PM, 2-4 PM, 4-6 PM, Hoy ASAP) o null",
   "is_emergency": true si es fuga grave/emergencia activa sino false,
-  "is_complete": true si el cliente ya proporcionó los 5 CAMPOS ESENCIALES: name, phone (o Caller ID disponible), address, diagnosis y time_window (o emergencia ASAP). NO bloquees is_complete por falta de email o mascotas si el cliente ya dio los 5 campos esenciales.
+  "is_complete": true si el cliente ya proporcionó los 5 CAMPOS ESENCIALES: name, phone, address, diagnosis y time_window (o emergencia ASAP).
 }}
 
 Historial de Conversación:
@@ -951,7 +1203,7 @@ Historial de Conversación:
 JSON:"""
 
         try:
-            raw = call_llm_hybrid(extract_prompt, "Eres un extractor de datos JSON estricto.", max_tokens=1500, json_mode=True)
+            raw = call_llm_hybrid(extract_prompt, "Eres un extractor de datos JSON estricto.", max_tokens=500, json_mode=True)
             raw = raw.replace("```json", "").replace("```", "").strip()
             if "{" in raw and "}" in raw:
                 raw = raw[raw.find("{"):raw.rfind("}")+1]
@@ -1156,11 +1408,23 @@ def get_tts_url(text: str, lang: str = "es") -> str:
     text_encoded = quote(text[:200])
     return f"https://translate.google.com/translate_tts?ie=UTF-8&q={text_encoded}&tl={lang}&client=tw-ob"
 
+_TTS_HTTP_CLIENT = None
+
+
+def _get_tts_http_client() -> httpx.AsyncClient:
+    global _TTS_HTTP_CLIENT
+    if _TTS_HTTP_CLIENT is None or _TTS_HTTP_CLIENT.is_closed:
+        _TTS_HTTP_CLIENT = httpx.AsyncClient(
+            timeout=httpx.Timeout(4.0, connect=2.0),
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        )
+    return _TTS_HTTP_CLIENT
+
+
 async def get_elevenlabs_tts(text: str, lang: str = "en") -> bytes:
     """
-    Genera audio con ElevenLabs API como motor de voz primario de Sofia Lin.
-    Sanitiza exhaustivamente el texto para asegurar diccion humana, fluida y natural
-    sin lectura de simbolos, guiones, corchetes, hashtags ni emojis.
+    Genera audio con ElevenLabs API en formato telefonico ligero (mp3_22050_32, baja latencia).
+    Sanitiza exhaustivamente el texto para diccion humana fluida sin romper contracciones.
     """
     text = sanitize_text_for_speech(text, lang)
     if not text.strip():
@@ -1169,7 +1433,7 @@ async def get_elevenlabs_tts(text: str, lang: str = "en") -> bytes:
     primary_key = os.getenv("ELEVENLABS_API_KEY")
     backup_key = os.getenv("ELEVENLABS_API_KEY_BACKUP")
     model_id = os.getenv("ELEVENLABS_MODEL_ID", "eleven_turbo_v2_5")
-    
+
     # Voz oficial femenina de Sofia Lin
     voice_id = os.getenv("ELEVENLABS_VOICE_ID", "EXAVITQu4vr4xnSDxMaL")
 
@@ -1190,9 +1454,14 @@ async def get_elevenlabs_tts(text: str, lang: str = "en") -> bytes:
     if not keys_to_try:
         return None
 
+    client = _get_tts_http_client()
+
     for role, key in keys_to_try:
         try:
-            url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
+            url = (
+                f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
+                "?output_format=mp3_22050_32&optimize_streaming_latency=3"
+            )
             headers = {
                 "xi-api-key": key,
                 "Content-Type": "application/json",
@@ -1203,19 +1472,20 @@ async def get_elevenlabs_tts(text: str, lang: str = "en") -> bytes:
                 "model_id": model_id,
                 "language_code": el_lang,
                 "voice_settings": {
-                    "stability": 0.48,          # Cadencia humana natural y expresiva
-                    "similarity_boost": 0.65,    # Permite adaptacion fonetica nativa segun el idioma sin acento extrangero forzado
-                    "style": 0.0,               # Cero distorsion ni acento forzado
+                    "stability": 0.45,
+                    "similarity_boost": 0.72,
+                    "style": 0.0,
                     "use_speaker_boost": True
                 }
             }
-            async with httpx.AsyncClient(timeout=3.5) as client:
-                res = await client.post(url, headers=headers, json=payload)
-                if res.status_code == 200 and res.content:
-                    logger.info(f"[TTS] ElevenLabs audio generado con exito (voz: {voice_id}, idioma: {el_lang}, modelo: {model_id}, clave: {role})")
-                    return res.content
-                else:
-                    logger.warning(f"[TTS] ElevenLabs clave {role} fallo con HTTP {res.status_code}: {res.text[:120]}")
+            res = await client.post(url, headers=headers, json=payload, timeout=3.5)
+            if res.status_code == 200 and res.content:
+                logger.info(
+                    f"[TTS] ElevenLabs OK (voz: {voice_id}, lang: {el_lang}, "
+                    f"modelo: {model_id}, bytes: {len(res.content)}, clave: {role})"
+                )
+                return res.content
+            logger.warning(f"[TTS] ElevenLabs clave {role} fallo con HTTP {res.status_code}: {res.text[:120]}")
         except Exception as e:
             logger.error(f"[TTS] Excepcion conectando a ElevenLabs clave {role}: {e}")
 
@@ -1268,22 +1538,18 @@ async def get_google_tts_bytes(text: str, lang: str = "es") -> bytes:
 
 async def get_tts_audio(text: str, lang: str = "en") -> bytes:
     """
-    Motor Maestro de Sintesis de Voz Sofia Lin:
-    1. Primario: ElevenLabs API (clave primaria)
-    2. Respaldo Nivel 1: ElevenLabs API (clave de respaldo si configurada)
-    3. Respaldo Ecosistema: Google TTS
+    Motor Maestro de Sintesis de Voz Sofia Lin (Prioridad Absoluta):
+    1. ElevenLabs Primaria -> 2. ElevenLabs Respaldo -> 3. Google TTS (Multilingue)
     """
     text = sanitize_text_for_speech(text, lang)
     if not text.strip():
         return None
 
-    # 1 y 2: Intentar ElevenLabs
     audio = await get_elevenlabs_tts(text, lang)
     if audio:
         return audio
 
-    # 3: Respaldo Google TTS
-    logger.warning("[TTS] ElevenLabs no disponible o cuota agotada. Activando respaldo Google TTS...")
+    logger.warning("[TTS] ElevenLabs no disponible. Activando respaldo Google TTS...")
     audio = await get_google_tts_bytes(text, lang)
     if audio:
         return audio
@@ -1321,7 +1587,6 @@ async def api_tts(request: Request):
         if not text:
             return Response(content=b"", media_type="audio/mpeg")
         
-        # Usar motor primario ElevenLabs con fallback escalonado
         audio_bytes = await get_tts_audio(text, lang)
         if audio_bytes:
             headers = {
@@ -1342,32 +1607,40 @@ _TTS_DISK_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "
 @app.get("/voice/tts")
 @app.get("/api/tts")
 async def api_tts_get(request: Request, text: str = "", lang: str = "en"):
-    """GET endpoint para reproduccion directa de audio sintetizado con cache inteligente (RAM + disco)"""
+    """GET endpoint para reproduccion directa de audio sintetizado con cache inteligente (RAM + disco) y anti-path-traversal"""
+    from pathlib import Path as _Path
     from fastapi.responses import Response
     if not _check_rate_limit(_get_client_ip(request), "tts_get", max_requests=40, window_seconds=60):
         return Response(content=b"", status_code=429, media_type="audio/mpeg")
-    clean_text = sanitize_text_for_speech(str(text)[:600], str(lang)[:5])
+    safe_lang = str(lang or "en").strip().lower()
+    if not re.fullmatch(r"[a-z]{2,5}", safe_lang):
+        safe_lang = "en"
+    clean_text = sanitize_text_for_speech(str(text)[:600], safe_lang)
     if not clean_text:
         return Response(content=b"", media_type="audio/mpeg")
-    
+
     import hashlib
-    clean_key = f"{lang}_{hashlib.md5(clean_text.strip().encode('utf-8')).hexdigest()}"
+    clean_key = f"{safe_lang}_{hashlib.md5(clean_text.strip().encode('utf-8')).hexdigest()}"
     if clean_key in _TTS_CACHE:
+        cached = _TTS_CACHE[clean_key]
         return Response(
-            content=_TTS_CACHE[clean_key],
+            content=cached,
             media_type="audio/mpeg",
             headers={
-                "Content-Length": str(len(_TTS_CACHE[clean_key])),
+                "Content-Length": str(len(cached)),
                 "Accept-Ranges": "none",
                 "Cache-Control": "public, max-age=86400"
             }
         )
 
-    disk_path = os.path.join(_TTS_DISK_CACHE_DIR, f"{clean_key}.mp3")
-    if os.path.isfile(disk_path):
+    cache_root = _Path(_TTS_DISK_CACHE_DIR).resolve()
+    disk_path_obj = (cache_root / f"{clean_key}.mp3").resolve()
+    if not disk_path_obj.is_relative_to(cache_root):
+        return Response(content=b"", status_code=400, media_type="audio/mpeg")
+
+    if disk_path_obj.is_file():
         try:
-            with open(disk_path, "rb") as f:
-                cached_bytes = f.read()
+            cached_bytes = disk_path_obj.read_bytes()
             if cached_bytes:
                 _TTS_CACHE[clean_key] = cached_bytes
                 return Response(
@@ -1383,15 +1656,16 @@ async def api_tts_get(request: Request, text: str = "", lang: str = "en"):
             pass
 
     try:
-        audio_bytes = await get_tts_audio(clean_text, lang)
+        audio_bytes = await get_tts_audio(clean_text, safe_lang)
         if audio_bytes:
             if len(_TTS_CACHE) > 300:
                 _TTS_CACHE.pop(next(iter(_TTS_CACHE)))
             _TTS_CACHE[clean_key] = audio_bytes
             try:
-                os.makedirs(_TTS_DISK_CACHE_DIR, exist_ok=True)
-                with open(disk_path, "wb") as f:
-                    f.write(audio_bytes)
+                os.makedirs(cache_root, exist_ok=True)
+                tmp_path = disk_path_obj.with_suffix(".tmp")
+                tmp_path.write_bytes(audio_bytes)
+                os.replace(tmp_path, disk_path_obj)
             except Exception:
                 pass
             headers = {
@@ -1471,7 +1745,7 @@ async def web_chat(request: Request):
             session_id = f"web_{hashlib.sha256(fp_src.encode('utf-8')).hexdigest()[:12]}"
 
         detected_lang = detect_customer_language(message) if lang == "auto" else lang
-        response = sofia_text_chat(message, user_id=session_id, lang=detected_lang)
+        response = await asyncio.to_thread(sofia_text_chat, message, session_id, detected_lang)
         return {"response": response, "lang": detected_lang, "session_id": session_id, "error": False}
     except Exception as e:
         logger.error(f"Web chat error: {e}")
@@ -1540,9 +1814,9 @@ async def telegram_webhook(req: Request, token: str = ""):
             owner_env = int((os.getenv("TELEGRAM_OWNER_ID") or "").strip() or OWNER_ID)
         except Exception:
             owner_env = OWNER_ID
-        is_owner = (int(user_id) == owner_env)
+        is_owner = (int(user_id) == owner_env and int(chat_id) == owner_env)
 
-        # Manejo de voz entrante con transcripcion Gemini
+        # Manejo de voz entrante con transcripcion Gemini (usando el mismo cliente y modelo activo gemini-3.5-flash-lite)
         if "voice" in msg:
             file_id = (msg.get("voice") or {}).get("file_id")
             tok = (os.getenv("TELEGRAM_BOT_TOKEN") or TELEGRAM_TOKEN or "").strip()
@@ -1557,21 +1831,24 @@ async def telegram_webhook(req: Request, token: str = ""):
                             if audio_resp.status_code == 200 and audio_resp.content:
                                 g_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GEMINI_KEY") or "").strip()
                                 if g_key:
-                                    from google import genai
                                     from google.genai import types as g_types
-                                    g_cli = genai.Client(api_key=g_key)
-                                    g_resp = g_cli.models.generate_content(
-                                        model="gemini-2.5-flash",
-                                        contents=[
-                                            g_types.Part.from_bytes(data=audio_resp.content, mime_type="audio/ogg"),
-                                            "Transcribe this voice message accurately in its original language. Return only the transcription text.",
-                                        ],
-                                    )
-                                    transcribed = (g_resp.text or "").strip()
+
+                                    def _transcribe_sync(raw_audio: bytes, key_str: str) -> str:
+                                        g_cli = _get_gemini_client(key_str, timeout_ms=15000)
+                                        g_resp = g_cli.models.generate_content(
+                                            model="gemini-3.5-flash-lite",
+                                            contents=[
+                                                g_types.Part.from_bytes(data=raw_audio, mime_type="audio/ogg"),
+                                                "Transcribe this voice message accurately in its original language. Return only the transcription text.",
+                                            ],
+                                        )
+                                        return (g_resp.text or "").strip()
+
+                                    transcribed = await asyncio.to_thread(_transcribe_sync, audio_resp.content, g_key)
                 except Exception as v_err:
                     logger.warning(f"[TG VOICE] Aviso transcripcion: {v_err}")
             if transcribed:
-                reply = sofia_text_chat(transcribed, f"tg_{user_id}", detect_customer_language(transcribed))
+                reply = await asyncio.to_thread(sofia_text_chat, transcribed, f"tg_{user_id}", detect_customer_language(transcribed))
                 await send_telegram_message(chat_id, f"*Transcripcion:* {transcribed}\n\n{reply}")
             else:
                 await send_telegram_message(chat_id, "Recibimos su nota de voz. Por favor escriba su direccion y problema para coordinar la visita.")
@@ -1751,7 +2028,13 @@ Lic. C-36 #1156542 | San Jose, CA
             dash_url = _build_signed_url(base_url, "/admin/dashboard", "dashboard:admin", ttl_seconds=86400)
             rec_url = _build_signed_url(base_url, "/voice/recordings/latest", "recordings:latest", ttl_seconds=86400)
             rep = build_kpi_report(period=period, dashboard_url=dash_url, recordings_url=rec_url)
-            await send_telegram_message(chat_id, rep["telegram_text"])
+            if rep.get("telegram_parse_mode") == "HTML":
+                try:
+                    await send_telegram_message(chat_id, rep["telegram_text"], parse_mode="HTML")
+                except TypeError:
+                    await send_telegram_message(chat_id, rep["telegram_text"])
+            else:
+                await send_telegram_message(chat_id, rep["telegram_text"])
             return {"ok": True}
         
         if text_lower.startswith("/ayuda") or text_lower == "help" or text_lower == "?":
@@ -1781,7 +2064,7 @@ _Soporte multilingue universal. Escriba cualquier mensaje o envie una nota de vo
         
         # ============ SOFIA RESPONDE A TODO — CON MEMORIA Y AGENDAMIENTO ============
         detected_tg_lang = detect_customer_language(text)
-        response = sofia_text_chat(text, f"tg_{user_id}", detected_tg_lang)
+        response = await asyncio.to_thread(sofia_text_chat, text, f"tg_{user_id}", detected_tg_lang)
         await send_telegram_message(chat_id, response)
 
     except Exception as e:
@@ -1789,20 +2072,24 @@ _Soporte multilingue universal. Escriba cualquier mensaje o envie una nota de vo
         
     return {"ok": True}
 
-async def send_telegram_message(chat_id: int, text: str):
-    """Envia mensaje de texto a Telegram via httpx asincrono con fallback a texto plano."""
+async def send_telegram_message(chat_id: int, text: str, parse_mode: str = "Markdown"):
+    """Envia mensaje de texto a Telegram via httpx asincrono (HTML o Markdown) con fallback limpio a texto plano."""
     tok = (os.getenv("TELEGRAM_BOT_TOKEN") or TELEGRAM_TOKEN or "").strip()
     if not tok:
         logger.error("TELEGRAM_BOT_TOKEN no configurado")
         return False
     url = f"https://api.telegram.org/bot{tok}/sendMessage"
+    payload = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(url, json={"chat_id": chat_id, "text": text, "parse_mode": "Markdown"})
+            resp = await client.post(url, json=payload)
             if resp.status_code == 200:
                 return True
             if resp.status_code == 400:
-                resp_plain = await client.post(url, json={"chat_id": chat_id, "text": text})
+                plain_text = re.sub(r"<[^>]+>", "", text) if parse_mode == "HTML" else text
+                resp_plain = await client.post(url, json={"chat_id": chat_id, "text": plain_text, "disable_web_page_preview": True})
                 if resp_plain.status_code == 200:
                     return True
             logger.warning(f"[TG SEND] HTTP {resp.status_code}: {resp.text[:200]}")
@@ -1822,7 +2109,7 @@ async def send_telegram_voice(chat_id: int, voice_url: str):
     return True
 
 async def send_telegram_voice_bytes(chat_id: int, audio_bytes: bytes):
-    """Envia audio como bytes a Telegram"""
+    """Envia audio como bytes a Telegram (sin requerir URL externa)"""
     import io
     tok = (os.getenv("TELEGRAM_BOT_TOKEN") or TELEGRAM_TOKEN or "").strip()
     if not tok:
@@ -1830,7 +2117,7 @@ async def send_telegram_voice_bytes(chat_id: int, audio_bytes: bytes):
     url = f"https://api.telegram.org/bot{tok}/sendVoice"
     files = {"voice": ("audio.mp3", io.BytesIO(audio_bytes), "audio/mpeg")}
     data = {"chat_id": chat_id}
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(timeout=15.0) as client:
         await client.post(url, data=data, files=files)
     return True
 
@@ -2149,7 +2436,7 @@ def save_appointment(name: str, phone: str, email: str, address: str, status: st
         "scheduled_time": scheduled_time,
         "google_calendar_link": "",
         "source": source,
-        "created_at": _dt.now().isoformat(),
+        "created_at": _dt.now(timezone.utc).isoformat(),
         "confirmed": False
     }
     # Persistencia inmediata (<20ms) para cero perdida de citas aunque falle red o Twilio tenga timeout
@@ -2557,6 +2844,11 @@ def get_saved_messages(request: Request, session_id: str = None, limit: int = 50
     if not _is_authorized_admin(request):
         return JSONResponse({"error": "Forbidden"}, status_code=403)
     msgs = store_get_messages(session_id=session_id, limit=limit)
+    if not msgs and (os.getenv("SUPABASE_URL") or "").strip() and (os.getenv("SUPABASE_KEY") or "").strip():
+        extra = {"session_id": f"eq.{session_id}"} if session_id else None
+        sb_msgs = fetch_supabase_rows("conversation_messages", limit=limit, extra_params=extra)
+        if sb_msgs:
+            msgs = sb_msgs
     return {"count": len(msgs), "messages": msgs}
 
 @app.get("/api/call-events")
@@ -2567,18 +2859,22 @@ def get_call_events(request: Request, limit: int = 50):
     if not _is_authorized_admin(request):
         return JSONResponse({"error": "Forbidden"}, status_code=403)
     events = store_get_call_events(limit=limit)
+    if not events and (os.getenv("SUPABASE_URL") or "").strip() and (os.getenv("SUPABASE_KEY") or "").strip():
+        sb_events = fetch_supabase_rows("call_events", limit=limit)
+        if sb_events:
+            events = sb_events
     return {"count": len(events), "events": events}
 
 @app.get("/health/version")
 def health_version():
-    commit_sha = (os.getenv("RENDER_GIT_COMMIT") or os.getenv("GIT_COMMIT") or "local-20261130")[:7]
+    commit_sha = (os.getenv("RENDER_GIT_COMMIT") or os.getenv("GIT_COMMIT") or "local-20261221")[:7]
     return {
         "status": "ok",
         "commit": commit_sha,
         "voice_engine": "twilio-gather-carrier-gemini",
-        "telephony_stt": "twilio_speech_recognition",
+        "telephony_stt": "twilio_phone_call_enhanced",
         "telephony_tts": "elevenlabs_multilingual_turbo",
-        "local_store": "sqlite_active"
+        "local_store": "sqlite_active",
     }
 
 # ============ TWILIO CARRIER VOICE ENDPOINTS (GEMINI + ELEVENLABS ENGINE) ============
@@ -2605,7 +2901,7 @@ CORPORATE INFORMATION AND IMMUTABLE RULES
    - Direct Line - On-Duty Human Dispatcher: (669) 234-2444
    - Official Email: moralesplumbing026@gmail.com
    - Website: www.morales-plumbing.com
-   - Founder & Technical Director: Alex G. Espinosa (Master Plumber & Environmental Engineer)
+   - Founder & Technical Director: Alex G. Espinosa Morales (Owner & Principal | C-36 Licensed Contractor)
 
 2. UNIVERSAL MULTILINGUAL SUPPORT & DYNAMIC ADAPTATION (ALL LANGUAGES):
    - LANGUAGE PRIORITY & DIALECT STANDARDS:
@@ -2639,7 +2935,7 @@ CORPORATE INFORMATION AND IMMUTABLE RULES
    - PAYMENT METHODS: Zelle, Credit/Debit Cards, Cash, and Checks. Official invoices with line-item breakdown.
 
 7. EMERGENCY & SAFETY PROTOCOLS:
-   - Gas Smell: Instruct caller to evacuate immediately, do not touch electrical switches, turn off main gas shutoff valve at meter if safe, and call 911/PG&E while certified technician is dispatched.
+   - Gas Smell: Instruct caller to evacuate immediately, do not touch electrical switches, and call 911/PG&E right away while certified technician is dispatched. Never advise DIY gas meter shutoff.
    - Active Flooding: Instruct caller to immediately close the Main Water Shutoff Valve while emergency team is en route.
 
 8. HUMAN DISPATCH TRANSFER:
@@ -2689,15 +2985,19 @@ def _start_call_recording_bg(call_sid: str, base_url: str = ""):
 @app.api_route("/voice/recording-status", methods=["GET", "POST"])
 async def voice_recording_status(request: Request):
     """Callback de Twilio cuando finaliza la grabacion de una llamada"""
+    import html as _rec_html
     form_data = await request.form() if request.method == "POST" else request.query_params
     if request.method == "POST" and not _verify_twilio_signature(request, dict(form_data)):
         return Response(content="Forbidden", status_code=403)
-    rec_sid = form_data.get("RecordingSid")
-    call_sid = form_data.get("CallSid") or ""
-    duration = str(form_data.get("RecordingDuration", "0"))
-    channels = str(form_data.get("RecordingChannels", "2"))
-    rec_status = str(form_data.get("RecordingStatus", "completed"))
+    rec_sid = str(form_data.get("RecordingSid") or "").strip()
+    call_sid = str(form_data.get("CallSid") or "").strip()[:64]
+    duration = str(form_data.get("RecordingDuration", "0"))[:16]
+    channels = str(form_data.get("RecordingChannels", "2"))[:8]
+    rec_status = str(form_data.get("RecordingStatus", "completed"))[:32]
     base_url = _get_base_url(request)
+
+    if rec_sid and not re.fullmatch(r"RE[0-9a-fA-F]{32}", rec_sid):
+        return Response(content="Invalid RecordingSid", status_code=400)
 
     if rec_sid:
         logger.info(f"[GRABACION] Grabacion completada: SID {rec_sid} (Duracion: {duration}s)")
@@ -2728,11 +3028,11 @@ async def voice_recording_status(request: Request):
                 panel_url = _build_signed_url(base_url, "/voice/recordings/latest", "recordings:latest", ttl_seconds=604800)
                 text_msg = (
                     f"<b>[AUDIO] NUEVA GRABACION DE LLAMADA DISPONIBLE</b>\n\n"
-                    f"- <b>Recording SID:</b> <code>{rec_sid}</code>\n"
-                    f"- <b>Call SID:</b> <code>{call_sid}</code>\n"
-                    f"- <b>Duracion:</b> {duration}s (Canales: {channels})\n"
-                    f"- <b>Escuchar Audio:</b> <a href=\"{direct_url}\">Reproducir Grabacion MP3</a>\n"
-                    f"- <b>Panel Completo:</b> <a href=\"{panel_url}\">Historial de Grabaciones</a>"
+                    f"- <b>Recording SID:</b> <code>{_rec_html.escape(rec_sid)}</code>\n"
+                    f"- <b>Call SID:</b> <code>{_rec_html.escape(call_sid)}</code>\n"
+                    f"- <b>Duracion:</b> {_rec_html.escape(duration)}s (Canales: {_rec_html.escape(channels)})\n"
+                    f"- <b>Escuchar Audio:</b> <a href=\"{_rec_html.escape(direct_url)}\">Reproducir Grabacion MP3</a>\n"
+                    f"- <b>Panel Completo:</b> <a href=\"{_rec_html.escape(panel_url)}\">Historial de Grabaciones</a>"
                 )
                 async with httpx.AsyncClient(timeout=10.0) as client:
                     await client.post(
@@ -2826,21 +3126,27 @@ async def get_latest_recordings_player(request: Request):
         except Exception as e:
             logger.error(f"Error listando grabaciones Twilio: {e}")
 
+    import html as _lp_html
     rows_html = ""
     for r in recs_data:
+        esc_sid = _lp_html.escape(str(r.get("sid", "")))
+        esc_date = _lp_html.escape(str(r.get("date", "")))
+        esc_dur = _lp_html.escape(str(r.get("duration", "0")))
+        esc_ch = _lp_html.escape(str(r.get("channels", "2")))
+        esc_url = _lp_html.escape(str(r.get("stream_url", "")))
         rows_html += f"""
         <tr style="border-bottom: 1px solid #1E3A5F;">
-            <td style="padding: 12px; font-family: monospace; color: #D4AF37;">{r['sid']}</td>
-            <td style="padding: 12px; color: #E2E8F0;">{r['date']} UTC</td>
-            <td style="padding: 12px; color: #64FFDA;">{r['duration']}s ({r['channels']} canales)</td>
+            <td style="padding: 12px; font-family: monospace; color: #D4AF37;">{esc_sid}</td>
+            <td style="padding: 12px; color: #E2E8F0;">{esc_date} UTC</td>
+            <td style="padding: 12px; color: #64FFDA;">{esc_dur}s ({esc_ch} canales)</td>
             <td style="padding: 12px;">
                 <audio controls preload="none" style="height: 36px; outline: none;">
-                    <source src="{r['stream_url']}" type="audio/mpeg">
+                    <source src="{esc_url}" type="audio/mpeg">
                     Tu navegador no soporta audio.
                 </audio>
             </td>
             <td style="padding: 12px;">
-                <a href="{r['stream_url']}" download="{r['sid']}.mp3" style="color: #D4AF37; text-decoration: none; font-weight: bold; padding: 6px 12px; background: rgba(212,175,55,0.15); border-radius: 4px; border: 1px solid #D4AF37;">Descargar</a>
+                <a href="{esc_url}" download="{esc_sid}.mp3" style="color: #D4AF37; text-decoration: none; font-weight: bold; padding: 6px 12px; background: rgba(212,175,55,0.15); border-radius: 4px; border: 1px solid #D4AF37;">Descargar</a>
             </td>
         </tr>
         """
@@ -2888,9 +3194,32 @@ async def get_latest_recordings_player(request: Request):
     """
     return HTMLResponse(content=html_content)
 
+_TWILIO_SPEECH_HINTS = (
+    "Morales Plumbing, San Jose, Santa Clara, Sunnyvale, Cupertino, Mountain View, "
+    "Milpitas, Campbell, Los Gatos, Morgan Hill, water heater, tankless, leak, pipe, "
+    "drain, gas smell, fuga, drenaje, calentador, plomero, emergencia, espanol"
+)
+
+
+def _build_optimized_gather(action_url: str, language: str = "en-US", timeout: int = 7) -> Gather:
+    """Construye <Gather> optimizado para telefonia real (menor silencio muerto y mejor STT)."""
+    return Gather(
+        input="speech",
+        action=action_url,
+        method="POST",
+        language=language,
+        speech_model="phone_call",
+        enhanced=True,
+        speech_timeout="1",
+        barge_in=True,
+        timeout=timeout,
+        hints=_TWILIO_SPEECH_HINTS,
+    )
+
+
 @app.api_route("/incoming-call", methods=["GET", "POST"])
 async def incoming_call_ws(request: Request):
-    """Controlador Maestro de Voz Sofia Lin - Morales Plumbing"""
+    """Controlador Maestro de Voz Sofia Lin - Morales Plumbing (Motor Carrier Directo)"""
     call_sid = None
     from_num = ""
     try:
@@ -2911,17 +3240,8 @@ async def incoming_call_ws(request: Request):
     if call_sid:
         voice_call_languages[call_sid] = "en"
         session_last_seen[f"phone_{call_sid}"] = time.time()
-    
-    # Saludo inicial agil en Inglés Neutro Californiano (Legal CPC § 632 + CSLB Lic. C-36 #1156542 + Multilingüe)
-    gather = Gather(
-        input="speech",
-        action=f"{base_url}/voice/process-turn",
-        method="POST",
-        language="en-US",
-        speech_timeout="auto",
-        barge_in=True,
-        timeout=5
-    )
+
+    gather = _build_optimized_gather(f"{base_url}/voice/process-turn", language="en-US", timeout=7)
     import urllib.parse
     greeting = INITIAL_GREETING_EN
     gather.play(f"{base_url}/voice/tts?text={urllib.parse.quote(greeting)}&lang=en")
@@ -2953,17 +3273,8 @@ async def voice_incoming_direct(request: Request):
     if call_sid:
         voice_call_languages[call_sid] = "en"
         session_last_seen[f"phone_{call_sid}"] = time.time()
-    
-    # Saludo inicial agil en Inglés Neutro Californiano
-    gather = Gather(
-        input="speech",
-        action=f"{base_url}/voice/process-turn",
-        method="POST",
-        language="en-US",
-        speech_timeout="auto",
-        barge_in=True,
-        timeout=5
-    )
+
+    gather = _build_optimized_gather(f"{base_url}/voice/process-turn", language="en-US", timeout=7)
     import urllib.parse
     greeting = INITIAL_GREETING_EN
     gather.play(f"{base_url}/voice/tts?text={urllib.parse.quote(greeting)}&lang=en")
@@ -2991,16 +3302,8 @@ async def voice_process_turn(request: Request):
         import urllib.parse
         current_lang = voice_call_languages.get(call_sid, "en")
         gather_lang = TWILIO_SPEECH_LANG_MAP.get(current_lang, "en-US")
-        if retry == "1":
-            gather = Gather(
-                input="speech",
-                action=f"{base_url}/voice/process-turn",
-                method="POST",
-                language=gather_lang,
-                speech_timeout="auto",
-                barge_in=True,
-                timeout=5
-            )
+        if retry in ("0", "1"):
+            gather = _build_optimized_gather(f"{base_url}/voice/process-turn", language=gather_lang, timeout=7)
             retry_text = RETRY_PROMPTS.get(current_lang, RETRY_PROMPTS["en"])
             gather.play(f"{base_url}/voice/tts?text={urllib.parse.quote(retry_text)}&lang={current_lang}")
             response.append(gather)
@@ -3023,6 +3326,7 @@ async def voice_process_turn(request: Request):
                     f"Call SID: {call_sid}\nIdioma: {current_lang}\nResumen:\n{summary_txt[:600]}",
                 )
                 text_sessions.pop(sess_key, None)
+                call_slot_state.pop(sess_key, None)
             goodbye_text = GOODBYE_PROMPTS.get(current_lang, GOODBYE_PROMPTS["en"])
             response.play(f"{base_url}/voice/tts?text={urllib.parse.quote(goodbye_text)}&lang={current_lang}")
             response.hangup()
@@ -3033,10 +3337,14 @@ async def voice_process_turn(request: Request):
     new_detected_lang = detect_customer_language(speech_result)
 
     # Si la conversación ya está en español (u otro idioma) y el cliente aporta datos cortos
-    # (dirección, números, ok, sí), mantenemos el idioma activo para evitar oscilaciones involuntarias.
+    # (dirección, números, ok, sí), mantenemos el idioma activo; pero permitimos cambio explicito a ingles.
     if previous_lang != "en" and new_detected_lang == "en":
-        english_explicit = ["speak english", "in english", "english please", "can you speak english", "switch to english"]
-        if any(e in speech_result.lower() for e in english_explicit):
+        wants_english = bool(
+            re.search(r"\benglish\b", speech_result.lower())
+            and not re.search(r"\b(no|not|don'?t)\s+(?:hablo\s+|speak\s+)?english\b", speech_result.lower())
+        )
+        en_content_hits = len(re.findall(r"\b(water|leak|pipe|heater|plumber|drain|sink|toilet|address|emergency|gas|tomorrow|today|help|need)\b", speech_result.lower()))
+        if wants_english or en_content_hits >= 2:
             lang = "en"
         else:
             lang = previous_lang
@@ -3045,32 +3353,55 @@ async def voice_process_turn(request: Request):
 
     voice_call_languages[call_sid] = lang
 
-    # 3. Filtro Anti-Spam / Telemarketing y Transferencia Inteligente a Despachador Humano
-    import unicodedata
-    def _strip_accents(val: str) -> str:
-        return ''.join(
-            c for c in unicodedata.normalize('NFD', (val or '').lower())
-            if unicodedata.category(c) != 'Mn'
-        )
-
+    # 3. Evaluacion PRIORITARIA de emergencia P0 + senales de plomeria ANTES de anti-spam
     speech_lower = speech_result.lower()
-    speech_clean_accents = _strip_accents(speech_result)
+    speech_clean_accents = _strip_accents_fast(speech_result).lower()
 
-    # 3A. Bloqueo inmediato de telemarketing, ventas de leads (Angi/SEO/seguros), robocalls y spam
-    spam_keywords = [
-        "angi", "angie's list", "angies list", "homeadvisor", "yelp ads", "seo", "google ranking",
-        "google business", "google listing", "verify your listing", "business profile", "free audit",
-        "first page", "marketing agency", "digital marketing", "web design", "business loan",
-        "merchant cash", "merchant services", "credit card processing", "working capital", "business funding",
-        "unanswered demand", "take on more demand", "lead generation", "buy leads", "selling leads",
-        "insurance quote", "payroll services", "telemarketing", "extended warranty", "warranty",
-        "recruiting", "staffing agency", "solar panel", "duct cleaning", "account manager",
-        "press 1", "press one", "important message regarding",
-        "agencia de marketing", "posicionamiento", "venta de leads", "prestamo comercial",
-        "perfil de google", "verificar su negocio", "garantia extendida", "procesamiento de tarjetas",
-        "reclutamiento", "presione 1", "mensaje importante"
-    ]
-    if any(sk in speech_lower or sk in speech_clean_accents for sk in spam_keywords):
+    user_session_id = f"phone_{call_sid}"
+    prev_user_text = " ".join(
+        str(m.get("content") or "")
+        for m in text_sessions.get(user_session_id, [])
+        if m.get("role") == "user"
+    )
+    combined_clean = _strip_accents_fast(f"{prev_user_text} {speech_result}").lower()
+
+    turn_p0_kind = _detect_critical_emergency(speech_result)
+    combined_p0_kind = turn_p0_kind or _detect_critical_emergency(combined_clean)
+    is_p0_emergency = bool(combined_p0_kind)
+
+    has_plumbing_or_commercial_cue = bool(
+        re.search(
+            r"\b(fuga|leak|pipe|tubo|tuberia|drain|drenaje|water\s*heater|calentador|gas|flood|inundacion|"
+            r"plumb|plomero|plomeria|commercial|comercial|contractor|contratista|emergenc|bid|estimate|"
+            r"cotizacion|toilet|inodoro|bano|faucet|llave|sink|lavabo|sewer|alcantarilla|clog|tapado|"
+            r"boiler|tankless|repipe|backflow|hoa|property\s*manager|work\s*order|appointment|cita|"
+            r"inspection|inspeccion|valve|valvula|main\s*line|mp-[a-z0-9]+)\b",
+            combined_clean,
+        )
+    )
+
+    # 3A. Filtro Anti-Spam con word boundaries (NUNCA cuelga a emergencias P0 ni falsos positivos como "Angie", "Paseo", "changing")
+    hard_spam_re = re.compile(
+        r"\b(angi'?s?\s+list|homeadvisor|yelp\s+ads|seo|google\s+ranking|verify\s+your\s+(?:google\s+)?(?:business\s+)?listing|"
+        r"free\s+audit|first\s+page|marketing\s+agency|digital\s+marketing|web\s+design|business\s+loan|"
+        r"merchant\s+cash|merchant\s+services|credit\s+card\s+processing|working\s+capital|business\s+funding|"
+        r"unanswered\s+demand|take\s+on\s+more\s+demand|lead\s+generation|buy\s+leads|selling\s+leads|"
+        r"insurance\s+quote|payroll\s+services|telemarketing|extended\s+warranty|vehicle\s+(?:extended\s+)?warranty|"
+        r"auto\s+warranty|car\s+warranty|recruiting|staffing\s+agency|solar\s+panel|duct\s+cleaning|"
+        r"press\s+1|press\s+one|important\s+message\s+regarding|"
+        r"agencia\s+de\s+marketing|posicionamiento|venta\s+de\s+leads|prestamo\s+comercial|"
+        r"verificar\s+su\s+negocio|garantia\s+extendida|procesamiento\s+de\s+tarjetas|reclutamiento|presione\s+1)\b",
+        re.IGNORECASE,
+    )
+    soft_spam_re = re.compile(
+        r"\b(angi|google\s+business(?:\s+profile)?|google\s+listing|business\s+profile|account\s+manager|perfil\s+de\s+google)\b",
+        re.IGNORECASE,
+    )
+    is_spam_call = (not is_p0_emergency) and (
+        bool(hard_spam_re.search(speech_clean_accents))
+        or (bool(soft_spam_re.search(speech_clean_accents)) and not has_plumbing_or_commercial_cue)
+    )
+    if is_spam_call:
         _log_call_event_dual(call_sid, from_number, "spam_blocked", lang, speech_result)
         decline_text = (
             "No estamos interesados, muchas gracias por llamar."
@@ -3131,38 +3462,25 @@ async def voice_process_turn(request: Request):
         "找老板", "may-ari", "propriétaire", "falar com o dono", "inhaber"
     ]
 
-    user_session_id = f"phone_{call_sid}"
-    prev_user_text = " ".join(
-        str(m.get("content") or "")
-        for m in text_sessions.get(user_session_id, [])
-        if m.get("role") == "user"
-    )
-    combined_clean = _strip_accents(f"{prev_user_text} {speech_result}")
-
     is_direct_transfer = (
         any(t in speech_lower or t in speech_clean_accents for t in direct_transfer_triggers)
         or bool(re.search(r"\b(representative|dispatcher)\b", speech_clean_accents))
     )
     is_owner_request = any(t in speech_lower or t in speech_clean_accents for t in owner_triggers)
 
-    is_p0_emergency = bool(_CRITICAL_GAS_RE.search(combined_clean) or _CRITICAL_FLOOD_RE.search(combined_clean))
-    has_plumbing_or_commercial_cue = bool(
-        re.search(
-            r"\b(fuga|leak|pipe|tubo|tuberia|drain|drenaje|water\s*heater|calentador|gas|flood|inundacion|"
-            r"plumb|plomero|plomeria|commercial|comercial|contractor|contratista|emergenc|bid|estimate|"
-            r"cotizacion|toilet|inodoro|bano|faucet|llave|sink|lavabo|sewer|alcantarilla|clog|tapado|"
-            r"boiler|tankless|repipe|backflow|hoa|property\s*manager|work\s*order|appointment|cita|"
-            r"inspection|inspeccion|valve|valvula|main\s*line|mp-[a-z0-9]+)\b",
-            combined_clean,
-        )
-    )
-
     if is_direct_transfer or is_owner_request:
         if is_p0_emergency or has_plumbing_or_commercial_cue:
             _TRANSFER_SCREEN_ATTEMPTS.pop(call_sid, None)
-            _log_call_event_dual(call_sid, from_number, "transfer_human", lang, speech_result)
-            transfer_text = TRANSFER_PROMPTS.get(lang, TRANSFER_PROMPTS["en"])
             import urllib.parse
+            if is_p0_emergency:
+                _log_call_event_dual(call_sid, from_number, "emergency_p0", lang, f"{combined_p0_kind}: {speech_result[:250]}")
+                _send_urgent_owner_alert(
+                    f"[EMERGENCIA P0 TRANSFERENCIA - {combined_p0_kind.upper()}]",
+                    f"Call SID: {call_sid}\nTelefono: {from_number}\nMensaje: {speech_result[:400]}",
+                )
+            _log_call_event_dual(call_sid, from_number, "transfer_human", lang, speech_result)
+            safety_pre = _get_p0_safety_instruction(combined_p0_kind, lang) if is_p0_emergency else ""
+            transfer_text = f"{safety_pre}{TRANSFER_PROMPTS.get(lang, TRANSFER_PROMPTS['en'])}".strip()
             response.play(f"{base_url}/voice/tts?text={urllib.parse.quote(transfer_text)}&lang={lang}")
             dial_kwargs = {
                 "timeout": 20,
@@ -3208,15 +3526,7 @@ async def voice_process_turn(request: Request):
             "could you please briefly share your plumbing issue or the reason for your call and your city?"
         )
         gather_lang = TWILIO_SPEECH_LANG_MAP.get(lang, "en-US")
-        gather = Gather(
-            input="speech",
-            action=f"{base_url}/voice/process-turn",
-            method="POST",
-            language=gather_lang,
-            speech_timeout="auto",
-            barge_in=True,
-            timeout=5,
-        )
+        gather = _build_optimized_gather(f"{base_url}/voice/process-turn", language=gather_lang, timeout=7)
         gather.play(f"{base_url}/voice/tts?text={urllib.parse.quote(screen_text)}&lang={lang}")
         response.append(gather)
         response.redirect(f"{base_url}/voice/process-turn?retry=1")
@@ -3238,51 +3548,50 @@ async def voice_process_turn(request: Request):
     except asyncio.TimeoutError:
         logger.warning(f"[VOICE TIMEOUT] sofia_text_chat excedio 9.5s para {call_sid}; devolviendo fallback rapido")
         _log_call_event_dual(call_sid, from_number, "voice_llm_timeout", lang, speech_result[:250])
+        p0_pre = _get_p0_safety_instruction(combined_p0_kind, lang) if is_p0_emergency else ""
         bot_reply = (
-            "Con mucho gusto le ayudamos en Morales Plumbing. Para agilizar su atencion, me confirma su direccion completa y horario preferido, o si es emergencia marque al 669 234 2444."
+            f"{p0_pre}Con mucho gusto le ayudamos en Morales Plumbing. Para agilizar su atencion, me confirma su direccion completa y horario preferido, o si es emergencia marque al 669 234 2444."
             if lang == "es"
-            else "I would be glad to help you here at Morales Plumbing. Could you please confirm your full service address and preferred time window, or call 669 234 2444 for immediate dispatch?"
+            else f"{p0_pre}I would be glad to help you here at Morales Plumbing. Could you please confirm your full service address and preferred time window, or call 669 234 2444 for immediate dispatch?"
         )
 
     # 5. Adaptacion a cadencia hablada natural para llamadas telefonicas
+    active_lang = voice_call_languages.get(call_sid, lang)
     is_booking_confirmed = "[ORDEN]" in bot_reply or ("MP-" in bot_reply and ("confirmad" in bot_reply.lower() or "ticket" in bot_reply.lower() or "codigo" in bot_reply.lower()))
     if is_booking_confirmed:
+        safety_lead = ""
+        if "[ORDEN]" in bot_reply:
+            pre = bot_reply.split("[ORDEN]", 1)[0].strip()
+            if pre:
+                safety_lead = pre + " "
         code_match = re.search(r'MP-\w+', bot_reply)
         code_str = code_match.group(0) if code_match else "MP CONFIRMADO"
         code_speech = code_str.replace('-', ' ')
         time_match = re.search(r'(?:Ventana|Horario|Time Window|时间段|Khung Giờ|Oras).*?:\s*([^\n]+)', bot_reply, re.IGNORECASE)
-        time_str = time_match.group(1).strip() if time_match else "la ventana acordada"
+        time_str = time_match.group(1).strip() if time_match else ("la ventana acordada" if active_lang == "es" else "your scheduled window")
 
         spoken_confirmations = {
-            "es": f"Excelente. Su cita ha quedado formalmente confirmada con el codigo {code_speech}. Uno de nuestros plomeros certificados con Licencia C 36, numero 11 56 542 acudira en su unidad taller durante la ventana de {time_str}. Le hemos enviado todos los detalles a su correo y recibira una notificacion con rastreo cuando el tecnico vaya en camino. Muchas gracias por comunicarse con Morales Plumbing.",
-            "en": f"Wonderful. Your appointment is officially confirmed under code {code_speech}. Our certified technician with License C 36, number 11 56 542 will arrive in a mobile workshop during your {time_str} window. We have sent the confirmation to your email, and you will receive tracking when en route. Thank you for choosing Morales Plumbing.",
-            "zh": f"太好了！您的预约已成功确认，确认编号为 {code_speech}。持有加州 C 36 执照的专业技师将在预约时间段上门服务，技师出发时您会收到实时定位通知。非常感谢您致电 Morales Plumbing！",
-            "vi": f"Dạ tuyệt vời! Lịch hẹn của quý khách đã được xác nhận với mã {code_speech}. Kỹ thuật viên có chứng chỉ Lic. C 36 số 11 56 542 sẽ đến đúng hẹn. Cảm ơn quý khách đã gọi cho Morales Plumbing!",
-            "tl": f"Maraming salamat po! Nakumpirma na po ang inyong appointment sa ilalim ng code na {code_speech}. Darating po ang aming lisensyadong tubero sa inyong takdang oras. Salamat po sa pagtawag sa Morales Plumbing!"
+            "es": f"{safety_lead}Excelente. Su cita ha quedado confirmada con el codigo {code_speech}. Un plomero certificado con Licencia C 36 numero 11 56 542 acudira durante la ventana de {time_str} bajo el Plan Free sin costo de diagnostico. Muchas gracias por llamar a Morales Plumbing.",
+            "en": f"{safety_lead}Wonderful. Your appointment is confirmed under code {code_speech}. Our certified technician with License C 36 number 11 56 542 will arrive during {time_str} under Plan Free with zero diagnostic fee. Thank you for calling Morales Plumbing.",
+            "zh": f"{safety_lead}太好了！您的预约已成功确认，确认编号为 {code_speech}。持有加州 C 36 执照的专业技师将在预约时间段上门服务。非常感谢您致电 Morales Plumbing！",
+            "vi": f"{safety_lead}Dạ tuyệt vời! Lịch hẹn của quý khách đã được xác nhận với mã {code_speech}. Kỹ thuật viên có chứng chỉ Lic. C 36 số 11 56 542 sẽ đến đúng hẹn. Cảm ơn quý khách đã gọi cho Morales Plumbing!",
+            "tl": f"{safety_lead}Maraming salamat po! Nakumpirma na po ang inyong appointment sa ilalim ng code na {code_speech}. Darating po ang aming lisensyadong tubero sa inyong takdang oras. Salamat po sa pagtawag sa Morales Plumbing!"
         }
-        clean_speech = sanitize_text_for_speech(spoken_confirmations.get(lang, spoken_confirmations["en"]), lang=lang)
+        clean_speech = sanitize_text_for_speech(spoken_confirmations.get(active_lang, spoken_confirmations["en"]), lang=active_lang)
     else:
         # Conversacion telefonica fluida: sanitizar speech eliminando emojis, simbolos, markdown y corchetes
-        clean_speech = sanitize_text_for_speech(bot_reply, lang=lang)
+        clean_speech = sanitize_text_for_speech(bot_reply, lang=active_lang)
 
     # 6. Cierre limpio sin Gather si la cita fue confirmada, o siguiente turno conversacional
     import urllib.parse
     audio_param = urllib.parse.quote(clean_speech)
-    tts_url = f"{base_url}/voice/tts?text={audio_param}&lang={lang}"
+    tts_url = f"{base_url}/voice/tts?text={audio_param}&lang={active_lang}"
     if is_booking_confirmed:
         response.play(tts_url)
         response.hangup()
     else:
-        gather_lang = TWILIO_SPEECH_LANG_MAP.get(lang, "en-US")
-        gather = Gather(
-            input="speech",
-            action=f"{base_url}/voice/process-turn",
-            method="POST",
-            language=gather_lang,
-            speech_timeout="auto",
-            barge_in=True,
-            timeout=5
-        )
+        gather_lang = TWILIO_SPEECH_LANG_MAP.get(active_lang, "en-US")
+        gather = _build_optimized_gather(f"{base_url}/voice/process-turn", language=gather_lang, timeout=7)
         gather.play(tts_url)
         response.append(gather)
         response.redirect(f"{base_url}/voice/process-turn?retry=1")
@@ -3305,6 +3614,7 @@ async def voice_transfer_status(request: Request):
     if dial_status == "completed":
         _log_call_event_dual(call_sid, from_number, "transfer_completed", lang, f"DialCallStatus={dial_status}")
         text_sessions.pop(f"phone_{call_sid}", None)
+        call_slot_state.pop(f"phone_{call_sid}", None)
         response.hangup()
         return Response(content=str(response), media_type="application/xml")
 
@@ -3319,15 +3629,7 @@ async def voice_transfer_status(request: Request):
         else "Our on-duty dispatcher is currently on another line. I would be glad to take your name, service address, and issue so they can call you right back. What is your address and plumbing issue?"
     )
     gather_lang = TWILIO_SPEECH_LANG_MAP.get(lang, "en-US")
-    gather = Gather(
-        input="speech",
-        action=f"{base_url}/voice/process-turn",
-        method="POST",
-        language=gather_lang,
-        speech_timeout="auto",
-        barge_in=True,
-        timeout=6,
-    )
+    gather = _build_optimized_gather(f"{base_url}/voice/process-turn", language=gather_lang, timeout=7)
     gather.play(f"{base_url}/voice/tts?text={quote(fallback_msg)}&lang={lang}")
     response.append(gather)
     response.redirect(f"{base_url}/voice/process-turn?retry=1")
@@ -3369,15 +3671,18 @@ async def voice_call_status(request: Request):
                 f"Call SID: {call_sid}\nDuracion: {duration}s\nResumen:\n{summary_txt[:600]}",
             )
             text_sessions.pop(sess_key, None)
+            call_slot_state.pop(sess_key, None)
+        voice_call_languages.pop(call_sid, None)
+        _TRANSFER_SCREEN_ATTEMPTS.pop(call_sid, None)
 
     return {"status": "ok", "call_sid": call_sid, "call_status": call_status}
 
 @app.websocket("/ws/twilio")
 async def twilio_ws(websocket: WebSocket):
     """
-    WebSocket Voice Gateway de Sofia Lin.
-    Las llamadas de voz telefonica operan via Twilio Carrier Voice Core (/voice/incoming y /voice/process-turn)
-    con motor de sintesis nativo multilingue ElevenLabs y Google Gemini.
+    WebSocket legacy desactivado para evitar latencia y conflictos de voz en llamadas.
+    Todas las llamadas operan mediante /incoming-call y /voice/process-turn con
+    motor de sintesis nativo multilingue ElevenLabs y Google Gemini.
     """
     await websocket.accept()
     logger.info("[TELEFONO] Conexion WebSocket recibida. Enrutando llamada a canal telefonico carrier.")
@@ -3766,9 +4071,19 @@ async def api_reports_dispatch(request: Request, period: str = "daily"):
     rep = build_kpi_report(period=period, dashboard_url=dash_url, recordings_url=rec_url)
 
     tg_ok = False
-    tg_chat = (os.getenv("TELEGRAM_OWNER_ID") or "").strip() or str(OWNER_ID)
-    if (os.getenv("TELEGRAM_BOT_TOKEN") or TELEGRAM_TOKEN or "").strip() and tg_chat:
-        tg_ok = await send_telegram_message(int(tg_chat), rep["telegram_text"])
+    tg_chat_raw = (os.getenv("TELEGRAM_OWNER_ID") or "").strip() or str(OWNER_ID)
+    try:
+        tg_chat_id = int(tg_chat_raw)
+    except ValueError:
+        tg_chat_id = OWNER_ID
+    if (os.getenv("TELEGRAM_BOT_TOKEN") or TELEGRAM_TOKEN or "").strip() and tg_chat_id:
+        if rep.get("telegram_parse_mode") == "HTML":
+            try:
+                tg_ok = await send_telegram_message(tg_chat_id, rep["telegram_text"], parse_mode="HTML")
+            except TypeError:
+                tg_ok = await send_telegram_message(tg_chat_id, rep["telegram_text"])
+        else:
+            tg_ok = await send_telegram_message(tg_chat_id, rep["telegram_text"])
 
     owner_email = (os.getenv("EMAIL_USER") or "moralesplumbing026@gmail.com").strip()
     email_ok = _send_email_universal(
@@ -3803,6 +4118,20 @@ def admin_executive_dashboard(request: Request):
     appointments = store_list_appointments(limit=50, legacy_json_path=APPOINTMENTS_FILE)
     call_events = store_get_call_events(limit=80)
     messages = store_get_messages(limit=80)
+    has_sb = bool((os.getenv("SUPABASE_URL") or "").strip() and (os.getenv("SUPABASE_KEY") or "").strip())
+    if has_sb:
+        if not appointments:
+            sb_appts = fetch_supabase_rows("appointments", limit=50)
+            if sb_appts:
+                appointments = sb_appts
+        if not call_events:
+            sb_evs = fetch_supabase_rows("call_events", limit=80)
+            if sb_evs:
+                call_events = sb_evs
+        if not messages:
+            sb_msgs = fetch_supabase_rows("conversation_messages", limit=80)
+            if sb_msgs:
+                messages = sb_msgs
 
     local_recs = store_get_recordings(limit=30)
     seen_sids = {r.get("recording_sid") for r in local_recs if r.get("recording_sid")}

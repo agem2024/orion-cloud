@@ -1,6 +1,6 @@
 """
 KPI Reporting Builder (Daily / Weekly) for Sofia Lin Dispatch Bot.
-Generates clean Telegram and HTML/Plain Email summaries with zero emojis.
+Generates clean Telegram HTML and HTML/Plain Email summaries with zero emojis.
 """
 import html
 from datetime import datetime, timedelta, timezone
@@ -29,17 +29,21 @@ def build_kpi_report(
     title_es = "REPORTE SEMANAL DE DESPACHO (7 DIAS)" if norm_period == "weekly" else "REPORTE DIARIO DE DESPACHO (24 HORAS)"
     by_ch = data.get("messages_by_channel") or {}
     ch_lines = ", ".join(f"{k}: {v}" for k, v in sorted(by_ch.items())) or "Sin mensajes registrados"
+    source_lbl = str(data.get("metrics_source") or "local_sqlite")
 
-    links_tg = ""
+    links_tg_html = ""
+    links_plain = ""
     if dashboard_url:
-        links_tg += f"\nPanel Ejecutivo: {dashboard_url}"
+        links_tg_html += f'\n- <a href="{html.escape(dashboard_url)}">Abrir Panel Ejecutivo Sofia Lin</a>'
+        links_plain += f"\nPanel Ejecutivo: {dashboard_url}"
     if recordings_url:
-        links_tg += f"\nGrabaciones: {recordings_url}"
+        links_tg_html += f'\n- <a href="{html.escape(recordings_url)}">Escuchar Grabaciones Recientes</a>'
+        links_plain += f"\nGrabaciones: {recordings_url}"
 
     telegram_text = (
-        f"*MORALES PLUMBING - {title_es}*\n"
-        f"Corte: {now_pt}\n\n"
-        f"*Llamadas y Despacho:*\n"
+        f"<b>MORALES PLUMBING - {html.escape(title_es)}</b>\n"
+        f"Corte: {html.escape(now_pt)} | Fuente: {html.escape(source_lbl)}\n\n"
+        f"<b>Llamadas y Despacho:</b>\n"
         f"- Llamadas atendidas: {data.get('total_calls', 0)}\n"
         f"- Spam bloqueado: {data.get('spam_blocked', 0)}\n"
         f"- Transferencias iniciadas: {data.get('transfers_initiated', 0)} "
@@ -47,17 +51,35 @@ def build_kpi_report(
         f"- Emergencias P0 detectadas: {data.get('emergencies_p0', 0)}\n"
         f"- Leads parciales (colgaron sin agendar): {data.get('partial_leads', 0)}\n"
         f"- Grabaciones registradas: {data.get('recordings_count', 0)}\n\n"
-        f"*Conversion y Mensajeria:*\n"
+        f"<b>Conversion y Mensajeria:</b>\n"
         f"- Citas agendadas: {data.get('appointments_count', 0)}\n"
         f"- Tasa de conversion: {data.get('conversion_rate_pct', 0.0)}%\n"
         f"- Mensajes entrantes totales: {data.get('messages_total', 0)}\n"
-        f"- Desglose por canal: {ch_lines}\n"
-        f"{links_tg}\n\n"
-        f"Lic. C-36 #1156542 | (669) 213-4422 | www.morales-plumbing.com"
+        f"- Desglose por canal: {html.escape(ch_lines)}"
+        f"{links_tg_html}\n\n"
+        f"Lic. C-36 #1156542 | DIR #1000854210 | Ofic: (669) 213-4422 | Bid/Despacho: (669) 234-2444 | www.morales-plumbing.com"
     ).strip()
 
     email_subject = f"[MORALES PLUMBING] {title_es} - {now_pt}"
-    email_text = telegram_text.replace("*", "")
+    email_text = (
+        f"MORALES PLUMBING - {title_es}\n"
+        f"Corte: {now_pt} | Fuente: {source_lbl}\n\n"
+        f"Llamadas y Despacho:\n"
+        f"- Llamadas atendidas: {data.get('total_calls', 0)}\n"
+        f"- Spam bloqueado: {data.get('spam_blocked', 0)}\n"
+        f"- Transferencias iniciadas: {data.get('transfers_initiated', 0)} "
+        f"(Contestadas: {data.get('transfers_completed', 0)} | Perdidas: {data.get('transfers_missed', 0)})\n"
+        f"- Emergencias P0 detectadas: {data.get('emergencies_p0', 0)}\n"
+        f"- Leads parciales (colgaron sin agendar): {data.get('partial_leads', 0)}\n"
+        f"- Grabaciones registradas: {data.get('recordings_count', 0)}\n\n"
+        f"Conversion y Mensajeria:\n"
+        f"- Citas agendadas: {data.get('appointments_count', 0)}\n"
+        f"- Tasa de conversion: {data.get('conversion_rate_pct', 0.0)}%\n"
+        f"- Mensajes entrantes totales: {data.get('messages_total', 0)}\n"
+        f"- Desglose por canal: {ch_lines}"
+        f"{links_plain}\n\n"
+        f"Lic. C-36 #1156542 | DIR #1000854210 | Ofic: (669) 213-4422 | Bid/Despacho: (669) 234-2444 | www.morales-plumbing.com"
+    ).strip()
 
     links_html = ""
     if dashboard_url:
@@ -88,7 +110,7 @@ def build_kpi_report(
           {links_html}
         </div>
         <div style="background:#0A192F;color:#cbd5e1;text-align:center;padding:14px;font-size:12px;">
-          MORALES PLUMBING | Lic. C-36 #1156542 | (669) 213-4422 | moralesplumbing026@gmail.com | www.morales-plumbing.com
+          MORALES PLUMBING | Lic. C-36 #1156542 | DIR #1000854210 | Ofic: (669) 213-4422 | Bid: (669) 234-2444 | moralesplumbing026@gmail.com | www.morales-plumbing.com
         </div>
       </div>
     </body>
@@ -99,6 +121,7 @@ def build_kpi_report(
         "period": norm_period,
         "generated_at_pt": now_pt,
         "metrics": data,
+        "telegram_parse_mode": "HTML",
         "telegram_text": telegram_text,
         "email_subject": email_subject,
         "email_text": email_text,

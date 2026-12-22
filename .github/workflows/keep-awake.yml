@@ -1,5 +1,7 @@
 name: Keep Render Awake
 
+permissions: {}
+
 on:
   schedule:
     - cron: '*/10 * * * *'
@@ -11,4 +13,4 @@ jobs:
     steps:
       - name: Ping Render Server
         run: |
-          curl -fsS -o /dev/null -w "%{http_code}" https://orion-cloud-1.onrender.com/health/version
+          curl -fsS --retry 2 --retry-delay 5 --max-time 30 -o /dev/null -w "%{http_code}" https://orion-cloud-1.onrender.com/health/version

@@ -405,7 +405,7 @@ def get_period_metrics(days: int = 1) -> Dict[str, Any]:
         with _get_conn() as conn:
             for r in conn.execute("SELECT call_sid, event_type, created_at FROM call_events").fetchall():
                 dt = _parse_iso_utc(r["created_at"])
-                if dt and dt < cutoff:
+                if dt is None or dt < cutoff:
                     continue
                 ev = str(r["event_type"] or "")
                 sid = str(r["call_sid"] or "")
@@ -426,7 +426,7 @@ def get_period_metrics(days: int = 1) -> Dict[str, Any]:
 
             for r in conn.execute("SELECT channel, role, created_at FROM conversation_messages").fetchall():
                 dt = _parse_iso_utc(r["created_at"])
-                if dt and dt < cutoff:
+                if dt is None or dt < cutoff:
                     continue
                 if str(r["role"] or "") == "user":
                     messages_total += 1
@@ -435,24 +435,61 @@ def get_period_metrics(days: int = 1) -> Dict[str, Any]:
 
             for r in conn.execute("SELECT created_at FROM appointments").fetchall():
                 dt = _parse_iso_utc(r["created_at"])
-                if dt and dt < cutoff:
+                if dt is None or dt < cutoff:
                     continue
                 appointments_count += 1
 
             for r in conn.execute("SELECT created_at FROM call_recordings").fetchall():
                 dt = _parse_iso_utc(r["created_at"])
-                if dt and dt < cutoff:
+                if dt is None or dt < cutoff:
                     continue
                 recordings_count += 1
     except Exception as e:
         logger.warning(f"Aviso calculando metricas SQLite: {e}")
 
     total_calls = len(call_sids)
+    metrics_source = "local_sqlite"
+
+    # Mezclar metricas durables desde Supabase (cuando este disponible) para resistir reinicios efimeros en Render
+    try:
+        from data_layer.cloud_sync import get_supabase_period_metrics
+        sb_metrics = get_supabase_period_metrics(days=days_clean)
+        if sb_metrics:
+            avail = sb_metrics.get("available_tables") or {}
+            used_cloud = False
+            if avail.get("call_events"):
+                total_calls = max(total_calls, int(sb_metrics.get("total_calls", 0)))
+                spam_blocked = max(spam_blocked, int(sb_metrics.get("spam_blocked", 0)))
+                transfers_initiated = max(transfers_initiated, int(sb_metrics.get("transfers_initiated", 0)))
+                transfers_completed = max(transfers_completed, int(sb_metrics.get("transfers_completed", 0)))
+                transfers_missed = max(transfers_missed, int(sb_metrics.get("transfers_missed", 0)))
+                partial_leads = max(partial_leads, int(sb_metrics.get("partial_leads", 0)))
+                emergencies_p0 = max(emergencies_p0, int(sb_metrics.get("emergencies_p0", 0)))
+                used_cloud = True
+            if avail.get("conversation_messages"):
+                sb_msg_total = int(sb_metrics.get("messages_total", 0))
+                sb_ch = sb_metrics.get("messages_by_channel") or {}
+                for ch_k, ch_v in sb_ch.items():
+                    messages_by_channel[ch_k] = max(messages_by_channel.get(ch_k, 0), int(ch_v))
+                messages_total = max(messages_total, sb_msg_total, sum(messages_by_channel.values()))
+                used_cloud = True
+            if avail.get("appointments"):
+                appointments_count = max(appointments_count, int(sb_metrics.get("appointments_count", 0)))
+                used_cloud = True
+            if avail.get("call_recordings"):
+                recordings_count = max(recordings_count, int(sb_metrics.get("recordings_count", 0)))
+                used_cloud = True
+            if used_cloud:
+                metrics_source = "supabase+sqlite"
+    except Exception as sb_err:
+        logger.warning(f"Aviso consultando metricas cloud Supabase: {sb_err}")
+
     denom = max(total_calls - spam_blocked, 0)
-    conversion_rate_pct = round((appointments_count / denom) * 100.0, 1) if denom > 0 else 0.0
+    conversion_rate_pct = min(round((appointments_count / denom) * 100.0, 1), 100.0) if denom > 0 else 0.0
 
     return {
         "period_days": days_clean,
+        "metrics_source": metrics_source,
         "total_calls": total_calls,
         "spam_blocked": spam_blocked,
         "transfers_initiated": transfers_initiated,
